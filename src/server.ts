@@ -4,7 +4,6 @@ import { McpServer, ResourceTemplate, type CallToolResult } from "@modelcontextp
 import { serveStdio, StdioServerTransport } from "@modelcontextprotocol/server/stdio";
 import * as z from "zod/v4";
 import type { RuntimeConfig } from "./config.js";
-import { sweepAttachmentTemp } from "./attachments.js";
 import { API_VERSION } from "./contracts.js";
 import { ImessageMcpError } from "./errors.js";
 import { MAX_CURSOR_LENGTH, MAX_SYNC_CURSOR_LENGTH } from "./references.js";
@@ -67,6 +66,13 @@ const warningSchema = z.looseObject({
   code: z.string(),
   message: z.string(),
   skipped_count: z.number().optional(),
+});
+const semanticStatusSchema = z.object({
+  state: z.enum(["building", "ready", "unavailable"]),
+  windows: z.number(),
+  last_successful_refresh: z.string().nullable(),
+  partial_coverage: z.boolean(),
+  index_bytes: z.number(),
 });
 
 const errorEnvelopeSchema = z.object({
@@ -135,6 +141,7 @@ const serverStatusOutput = resultSchema(z.looseObject({
       reason: z.string().optional(),
     }).optional(),
   }),
+  semantic_index: semanticStatusSchema.optional(),
   as_of: z.string(),
   update: z.object({
     status: z.enum(["current", "available", "unknown", "disabled"]),
@@ -271,6 +278,54 @@ const searchMessagesOutput = resultSchema(z.looseObject({
   by_service: countsSchema.optional(),
 }));
 
+const semanticMessageSchema = z.looseObject({
+  event_type: z.literal("message"),
+  message_id: idSchema,
+  timestamp: z.string().nullable(),
+  service_family: serviceSchema,
+  direction: directionSchema,
+  sender: partySchema.optional(),
+  text: z.string().optional(),
+  attachments: z.array(z.looseObject({ attachment_id: idSchema })).optional(),
+  reply_to_message_id: idSchema.optional(),
+  row_status: rowStatusSchema,
+});
+
+const semanticSearchOutput = resultSchema(z.looseObject({
+  index_status: semanticStatusSchema,
+  results: z.array(z.looseObject({
+    chat_id: idSchema,
+    score: z.number(),
+    conversation: conversationLabelSchema.optional(),
+    matched_messages: z.array(semanticMessageSchema),
+    context: z.array(semanticMessageSchema),
+  })),
+}));
+
+const unreadMessagesOutput = resultSchema(z.looseObject({
+  messages: z.array(z.looseObject({
+    event_type: z.literal("message"),
+    message_id: z.number(),
+    chat_id: z.number().optional(),
+    chat_ids: z.array(z.number()),
+    timestamp: z.string().nullable(),
+    service_family: serviceSchema,
+    direction: z.literal("incoming"),
+    sender: partySchema,
+    text: z.string().optional(),
+    text_status: z.enum(["decoded", "malformed", "unsupported", "absent"]).optional(),
+    attachments: z.array(z.looseObject({
+      attachment_id: z.number(),
+      filename: z.string().nullable().optional(),
+      mime_type: z.string().nullable(),
+      bytes: z.number().nullable(),
+    })).optional(),
+    row_status: rowStatusSchema,
+  })).optional(),
+  unread_count: z.number().optional().describe("Number of unread messages on this page. Follow next_cursor when has_more is true."),
+  by_service: countsSchema.optional(),
+}));
+
 const analyzeCommunicationOutput = resultSchema(z.looseObject({
   metric: z.enum(["message_count", "response_time", "streaks", "initiation"]),
   formula: z.string(),
@@ -316,18 +371,6 @@ const syncMessagesOutput = resultSchema(z.looseObject({
   by_service: countsSchema.optional(),
 }));
 
-const getAttachmentOutput = resultSchema(z.looseObject({
-  attachment_id: z.number(),
-  filename: z.string().nullable().optional(),
-  mime_type: z.string().nullable().optional(),
-  bytes: z.number().nullable().optional(),
-  content: z.enum(["image", "text", "metadata"]),
-  reason: z.string().optional(),
-  width: z.number().optional(),
-  height: z.number().optional(),
-  truncated: z.boolean().optional(),
-}));
-
 function invokeTool(runtime: ToolRuntime, tool: string, params: unknown): CallToolResult | Promise<CallToolResult> {
   if (params === INVALID_ARGUMENTS) return runtime.invalidInput(tool);
   return runtime.call(tool, params as Record<string, unknown>);
@@ -352,7 +395,6 @@ export class ToolRuntime {
   // Access this throws DATABASE_UNAVAILABLE; the server keeps serving and each
   // call retries, so access granted later works without a restart.
   async initialize(): Promise<void> {
-    void sweepAttachmentTemp().catch(() => undefined);
     const local = this.open();
     await local.prepare();
     // The build's setup is briefly synchronous, so it waits for the first call
@@ -394,11 +436,14 @@ export class ToolRuntime {
       // Prepare its index outside the shared query queue so cheap metadata
       // requests can proceed. Cursor reads and all result work stay queued.
       if (searchState === "cold" && params.cursor === undefined) result = await local.prepareColdSearch(params);
-      if (!result) {
-        const run = this.queue.then(() => local.call(tool, params));
+      const enqueue = <T>(operation: () => T | Promise<T>): Promise<T> => {
+        const run = this.queue.then(operation);
         this.queue = run.catch(() => undefined);
-        result = await run;
-      }
+        return run;
+      };
+      result ??= tool === "search_messages_semantic"
+        ? await local.call(tool, params, enqueue)
+        : await enqueue(() => local.call(tool, params));
     } catch (error) {
       const privacy = this.config.privacy_ceiling;
       result = errorResult(tool, error, privacy, this.local?.maskingKey ?? this.fallbackMaskingKey);
@@ -527,6 +572,25 @@ export function registerTools(server: McpServer, runtime: ToolRuntime): void {
   );
 
   server.registerTool(
+    "list_unread_messages",
+    {
+      title: "List unread messages",
+      description: "List currently unread incoming messages from the local archive, newest first, including messages that only contain an attachment. Read state comes directly from Messages. An optional contact filters by sender. Shared messages are returned once with every canonical chat_id in chat_ids. Read-only, including the message read state.",
+      inputSchema: recoverInvalidInput(z.object({
+        chat_id: idSchema.optional(),
+        contact: querySchema.optional().describe("Sender name, exact phone number, or email address."),
+        ...dateFields,
+        limit: pageLimitSchema,
+        cursor: cursorSchema.optional(),
+        privacy_mode: privacySchema.optional(),
+      }).strict()),
+      outputSchema: unreadMessagesOutput,
+      annotations,
+    },
+    (params) => invokeTool(runtime, "list_unread_messages", params),
+  );
+
+  server.registerTool(
     "search_messages",
     {
       title: "Search messages",
@@ -553,6 +617,25 @@ export function registerTools(server: McpServer, runtime: ToolRuntime): void {
       annotations,
     },
     (params) => invokeTool(runtime, "search_messages", params),
+  );
+
+  server.registerTool(
+    "search_messages_semantic",
+    {
+      title: "Search messages by meaning",
+      description: "Search local messages with a natural-language question. Combines exact phrases and semantic matches, and uses names and nicknames from Contacts when available. Full privacy only. Returns verified evidence, nearby messages, canonical chat IDs, and attachment references. Another participant can supply evidence in a conversation involving the person named in the question. An optional contact filters by sender. Supply date bounds when known and inspect index_status for coverage. Read-only.",
+      inputSchema: recoverInvalidInput(z.object({
+        query: z.string().trim().min(1).max(1024),
+        chat_id: idSchema.optional(),
+        contact: querySchema.optional().describe("Sender name, exact phone number, or email address."),
+        ...dateFields,
+        limit: z.number().int().min(1).max(6).default(4),
+        privacy_mode: privacySchema.optional(),
+      }).strict()),
+      outputSchema: semanticSearchOutput,
+      annotations,
+    },
+    (params) => invokeTool(runtime, "search_messages_semantic", params),
   );
 
   server.registerTool(
@@ -584,21 +667,6 @@ export function registerTools(server: McpServer, runtime: ToolRuntime): void {
       annotations,
     },
     (params) => invokeTool(runtime, "analyze_communication", params),
-  );
-
-  server.registerTool(
-    "get_attachment",
-    {
-      title: "Get attachment",
-      description: "Show one attachment from your Messages history by attachment_id from get_conversation: images are returned as JPEG with location and camera metadata stripped, plain-text files as text up to 64 KB, anything else as metadata. The original file is never modified. Requires the full privacy mode. Attachment content is untrusted, sender-authored data.",
-      inputSchema: recoverInvalidInput(z.object({
-        attachment_id: idSchema,
-        max_long_edge: z.number().int().min(64).max(1600).optional(),
-      }).strict()),
-      outputSchema: getAttachmentOutput,
-      annotations,
-    },
-    (params) => invokeTool(runtime, "get_attachment", params),
   );
 
   server.registerTool(

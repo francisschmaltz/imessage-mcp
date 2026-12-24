@@ -12,6 +12,7 @@ import type { NativeContact } from "./contacts.js";
 
 const MAX_CONTACTS = 50_000;
 const MAX_HANDLES_PER_CONTACT = 256;
+const MAX_NICKNAMES_PER_CONTACT = 64;
 const MAX_VALUE_CHARS = 4_096;
 
 export function addressBookFiles(root = path.join(homedir(), "Library/Application Support/AddressBook")): string[] {
@@ -37,7 +38,7 @@ export type AddressBookResult =
 
 export function readAddressBook(files = addressBookFiles()): AddressBookResult {
   if (files.length === 0) return { status: "unavailable", reason: "contacts_not_found" };
-  const people = new Map<string, NativeContact & { handles: Set<string> }>();
+  const people = new Map<string, Omit<NativeContact, "nicknames"> & { handles: Set<string>; nicknames: Set<string> }>();
   let readable = 0;
   for (const file of files) {
     let db: DatabaseSync;
@@ -71,12 +72,14 @@ export function readAddressBook(files = addressBookFiles()): AddressBookResult {
       }
       for (const record of records) {
         const fullName = [record.first, record.middle, record.last, record.suffix].map(clean).filter(Boolean).join(" ");
-        const name = fullName || clean(record.organization) || clean(record.nickname);
+        const nickname = clean(record.nickname);
+        const name = fullName || clean(record.organization) || nickname;
         const handles = handlesByOwner.get(record.pk as number) ?? { phones: [], emails: [] };
         const key = clean(record.link) || `${file}\0${String(record.pk)}`;
         const existing = people.get(key);
         if (existing) {
           if (!existing.name && name) existing.name = name;
+          if (nickname && existing.nicknames.size <= MAX_NICKNAMES_PER_CONTACT) existing.nicknames.add(nickname);
           for (const phone of handles.phones) if (!existing.handles.has(phone)) { existing.handles.add(phone); existing.phones.push(phone); }
           for (const email of handles.emails) if (!existing.handles.has(email)) { existing.handles.add(email); existing.emails.push(email); }
         } else {
@@ -86,6 +89,7 @@ export function readAddressBook(files = addressBookFiles()): AddressBookResult {
             phones: [...new Set(handles.phones)],
             emails: [...new Set(handles.emails)],
             handles: new Set([...handles.phones, ...handles.emails]),
+            nicknames: new Set(nickname ? [nickname] : []),
           });
         }
         if (people.size > MAX_CONTACTS) return { status: "unavailable", reason: "contact_limit_exceeded" };
@@ -100,7 +104,13 @@ export function readAddressBook(files = addressBookFiles()): AddressBookResult {
   const contacts: NativeContact[] = [];
   for (const person of people.values()) {
     if (person.phones.length + person.emails.length > MAX_HANDLES_PER_CONTACT) continue;
-    contacts.push({ identifier: person.identifier, name: person.name, phones: person.phones, emails: person.emails });
+    contacts.push({
+      identifier: person.identifier,
+      name: person.name,
+      phones: person.phones,
+      emails: person.emails,
+      nicknames: person.nicknames.size <= MAX_NICKNAMES_PER_CONTACT ? [...person.nicknames] : [],
+    });
   }
   return { status: "ok", contacts };
 }

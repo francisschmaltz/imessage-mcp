@@ -42,8 +42,12 @@ for (const file of iconFiles) {
   cpSync(path.join(repository, file), path.join(stage, file));
 }
 
-// Every runtime dependency is plain JavaScript, so no install script has to run.
-run("npm", ["ci", "--omit=dev", "--ignore-scripts", "--no-audit", "--no-fund"], stage);
+// Stage the same Apple Silicon semantic dependencies on either Mac builder.
+// The Intel runtime can still run the tools that use only built-in SQLite.
+run("npm", ["ci", "--cpu=arm64", "--omit=dev", "--ignore-scripts", "--no-audit", "--no-fund"], stage);
+const onnxBinaries = path.join(stage, "node_modules", "onnxruntime-node", "bin", "napi-v6");
+for (const platform of ["linux", "win32"]) rmSync(path.join(onnxBinaries, platform), { recursive: true, force: true });
+run(process.execPath, ["scripts/check-native-dependencies.mjs", stage, "--desktop"], repository);
 // pack already drops lockfiles, source maps, and declarations. Delete the lock
 // anyway so the staged tree and the bundle stay the same set of files.
 rmSync(path.join(stage, "package-lock.json"));

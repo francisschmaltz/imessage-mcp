@@ -149,7 +149,9 @@ describe("decoding and release hardening", () => {
     const publicNpm = release.slice(release.indexOf("  verify-public-npm:"), release.indexOf("  publish-registry:"));
     expect(publicNpm).toContain("--omit=dev");
     expect(publicNpm).toContain("cmp ");
-    expect(publicNpm).toContain("-name '*.node'");
+    expect(publicNpm).toContain('node scripts/check-native-dependencies.mjs "$SCRATCH/node_modules"');
+    expect(publicNpm).toContain('npm ls --prefix "$SCRATCH" --omit=dev --all --json');
+    expect(publicNpm).toContain("if (locked !== info.version)");
     expect(release).not.toContain("verify-installed-graph");
 
     const registry = release.slice(release.indexOf("  publish-registry:"), release.indexOf("  publish-github-release:"));

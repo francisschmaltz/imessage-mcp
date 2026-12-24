@@ -16,11 +16,12 @@ Usage:
   imessage-mcp help
 
 Options:
-  -t, --transport <mode>   stdio (default) or http (loopback, bearer token)
+  -t, --transport <mode>   stdio (default) or http (bearer token)
   -p, --port <number>      HTTP port (default 3000)
+      --bind <address>     HTTP address: 127.0.0.1 (default) or 0.0.0.0 (private networks)
       --database <path>    a copy of chat.db instead of this Mac's Messages
       --contacts <mode>    live (default) names handles from Contacts; none does not
-      --privacy <mode>     full (default), redacted, or aggregate
+      --privacy <mode>     full, redacted, or aggregate (default: full for stdio, redacted for HTTP)
       --json               JSON output for doctor
   -h, --help               show this help
   -v, --version            show the version
@@ -36,6 +37,7 @@ async function main(): Promise<void> {
     options: {
       transport: { type: "string", short: "t", default: "stdio" },
       port: { type: "string", short: "p", default: "3000" },
+      bind: { type: "string" },
       database: { type: "string" },
       contacts: { type: "string" },
       privacy: { type: "string" },
@@ -65,6 +67,7 @@ async function main(): Promise<void> {
     contacts: parsed.values.contacts,
     privacy: parsed.values.privacy,
     transport,
+    bind: parsed.values.bind,
     port: Number(parsed.values.port),
   });
   if (command === "doctor") {

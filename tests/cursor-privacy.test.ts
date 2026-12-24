@@ -78,7 +78,7 @@ describe("private page cursors", () => {
       `);
       db.close();
       const runtime = new LocalToolRuntime({ database_path: databasePath, source_mode: "copy", contacts_mode: "none",
-        privacy_ceiling: privacy, transport: "stdio", port: 3000 });
+        privacy_ceiling: privacy, transport: "stdio", bind_address: "127.0.0.1", port: 3000 });
       try {
         for (const [tool, params] of [
           ["list_conversations", {}], ["get_conversation", { chat_id: 1 }],

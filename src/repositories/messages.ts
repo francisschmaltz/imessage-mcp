@@ -4,6 +4,7 @@ import path from "node:path";
 import type { PrivacyMode, ServiceFamily, Warning, Watermark } from "../contracts.js";
 import { makeBudget, serviceFamily } from "../contracts.js";
 import type { UnifiedContactResolver } from "../contacts.js";
+import { normalizeHandle } from "../contacts.js";
 import type { DatabaseContext, DatabaseRequest } from "../database.js";
 import { assertFrozenTraversal, parseWatermark, watermarkToken } from "../database.js";
 import type { DecodeResult, EditMetadataResult, MessageTextDecoder } from "../decoder.js";
@@ -11,7 +12,7 @@ import { populatedMessageText } from "../decoder.js";
 import { ImessageMcpError } from "../errors.js";
 import { decodeCursor, encodeCursor, positiveId } from "../references.js";
 import { validateSender } from "../sender.js";
-import { columnSql, serviceFamilyCase, serviceFamilyPredicate, serviceSql } from "../schema-sql.js";
+import { columnSql, hasColumn, serviceFamilyCase, serviceFamilyPredicate, serviceSql } from "../schema-sql.js";
 import type { DateBounds } from "../time.js";
 import {
   appleTimestampBoundary,
@@ -25,6 +26,8 @@ import {
 } from "../time.js";
 
 import { resolveUniqueMessageGuids } from "./message-integrity.js";
+import { conversationChatIds } from "./conversations.js";
+import { membershipFields, messageConversationIds, registerConversationTopology } from "./conversation-topology.js";
 import { MAX_ATTRIBUTED_BODY_BYTES } from "../limits.js";
 
 function incompletePageError(
@@ -63,6 +66,7 @@ export interface TimelineEvent {
     read_at?: string | null;
   };
   attachments?: Array<{
+    attachment_id: number;
     filename: string | null;
     mime_type: string | null;
     bytes: number | null;
@@ -257,6 +261,7 @@ function loadAttachments(
   const columns = request.capabilities.tables.attachment ?? [];
   const select = [
     "maj.message_id",
+    "a.ROWID AS attachment_id",
     columns.includes("transfer_name") ? "a.transfer_name" : "NULL AS transfer_name",
     columns.includes("filename") ? "a.filename" : "NULL AS filename",
     columns.includes("mime_type") ? "a.mime_type" : "NULL AS mime_type",
@@ -268,7 +273,7 @@ function loadAttachments(
   const stats = request.db.prepare(
     `SELECT COUNT(*) AS rows,
             COALESCE(SUM(${statsParts.length ? statsParts.join(" + ") : "0"}), 0) AS bytes,
-            COALESCE(MAX(${statsParts.length ? `MAX(${statsParts.join(", ")})` : "0"}), 0) AS max_value
+            COALESCE(MAX(${statsParts.length > 1 ? `MAX(${statsParts.join(", ")})` : statsParts[0] ?? "0"}), 0) AS max_value
      FROM message_attachment_join maj
      JOIN attachment a ON a.ROWID = maj.attachment_id
      WHERE maj.message_id IN (${placeholders(messageIds)})`,
@@ -299,10 +304,15 @@ function loadAttachments(
       ? path.join(ACCOUNT_HOME_DIRECTORY, filename.slice(2))
       : filename && path.isAbsolute(filename) ? filename : null;
     const totalBytes = Number(row.total_bytes);
+    const attachmentId = Number(row.attachment_id);
+    if (!Number.isSafeInteger(attachmentId) || attachmentId <= 0) {
+      throw new ImessageMcpError("UNSUPPORTED_SCHEMA", "attachment metadata contains an invalid identifier");
+    }
     if (row.total_bytes !== null && row.total_bytes !== undefined && (!Number.isSafeInteger(totalBytes) || totalBytes < 0)) {
       throw new ImessageMcpError("UNSUPPORTED_SCHEMA", "attachment metadata contains an invalid byte count");
     }
     const attachment = {
+      attachment_id: attachmentId,
       filename: publicName ? path.basename(publicName) : null,
       mime_type: typeof row.mime_type === "string" ? row.mime_type : null,
       bytes: row.total_bytes === null || row.total_bytes === undefined ? null : totalBytes,
@@ -499,6 +509,28 @@ function validateMessageRows(rows: MessageRow[]): MessageRow[] {
   return rows;
 }
 
+function appendDateBounds(bounds: DateBounds, where: string[], bindings: unknown[]): void {
+  if (bounds.from_unix_seconds !== undefined) {
+    const boundary = appleTimestampBoundary(bounds.from_unix_seconds);
+    where.push(appleTimestampBoundarySql("m.date", ">=", "?", "?"));
+    bindings.push(boundary.nanoseconds, boundary.seconds);
+  }
+  if (bounds.to_unix_seconds !== undefined) {
+    const boundary = appleTimestampBoundary(bounds.to_unix_seconds);
+    where.push(appleTimestampBoundarySql("m.date", "<", "?", "?"));
+    bindings.push(boundary.nanoseconds, boundary.seconds);
+  }
+}
+
+function chatServiceSelect(request: DatabaseRequest): string {
+  return hasColumn(request, "chat", "service_name")
+    ? `CASE
+        WHEN COUNT(DISTINCT ${serviceFamilyCase("c.service_name")}) = 1 THEN MIN(c.service_name)
+        ELSE 'unknown'
+      END`
+    : "NULL";
+}
+
 function loadRows(input: {
   request: DatabaseRequest;
   chatIds: number[];
@@ -518,16 +550,7 @@ function loadRows(input: {
     rowPredicate(request, input.eventFilters),
   ];
   const bindings: unknown[] = [...input.chatIds, input.frozen.max_message_id];
-  if (input.bounds.from_unix_seconds !== undefined) {
-    const boundary = appleTimestampBoundary(input.bounds.from_unix_seconds);
-    where.push(appleTimestampBoundarySql("m.date", ">=", "?", "?"));
-    bindings.push(boundary.nanoseconds, boundary.seconds);
-  }
-  if (input.bounds.to_unix_seconds !== undefined) {
-    const boundary = appleTimestampBoundary(input.bounds.to_unix_seconds);
-    where.push(appleTimestampBoundarySql("m.date", "<", "?", "?"));
-    bindings.push(boundary.nanoseconds, boundary.seconds);
-  }
+  appendDateBounds(input.bounds, where, bindings);
   if (input.service) {
     where.push(serviceFamilyPredicate(serviceSql(request, "m", "scoped"), input.service));
   }
@@ -537,14 +560,8 @@ function loadRows(input: {
     bindings.push(exactDate, exactDate, input.before.rowid);
   }
 
-  const chatService = (request.capabilities.tables.chat ?? []).includes("service_name")
-    ? `CASE
-        WHEN COUNT(DISTINCT ${serviceFamilyCase("c.service_name")}) = 1 THEN MIN(c.service_name)
-        ELSE 'unknown'
-      END`
-    : "NULL";
   const scopeCte = (ids?: bigint[]) => `WITH scoped_messages AS (
-    SELECT cmj.message_id, ${chatService} AS service_name
+    SELECT cmj.message_id, ${chatServiceSelect(request)} AS service_name
     FROM chat_message_join cmj
     JOIN chat c ON c.ROWID = cmj.chat_id
     WHERE cmj.chat_id IN (${placeholders(input.chatIds)})
@@ -652,8 +669,12 @@ async function materialize(input: {
   frozen: Watermark;
   allowPartial: boolean;
   includeAttachmentPaths: boolean;
+  details?: "thread" | "replies" | "inbox";
 }): Promise<{ events: TimelineEvent[]; warnings: Warning[] }> {
-  const userRows = input.rows.filter((row) => row.item_type === 0 && row.is_system_message === 0);
+  const includeThreadDetails = (input.details ?? "thread") === "thread";
+  const includeReplies = input.details !== "inbox";
+  const systemRow = (row: MessageRow) => (row.item_type ?? 0) !== 0 || Number(row.is_system_message) === 1;
+  const userRows = input.rows.filter((row) => !systemRow(row));
   resolveUniqueMessageGuids(
     input.request,
     userRows.map((row) => row.guid),
@@ -672,7 +693,7 @@ async function materialize(input: {
   const unsupportedStorage = input.rows.filter((row) =>
     (row.text_type !== "text" && row.text_type !== "null") ||
     (row.attributed_body_type !== "blob" && row.attributed_body_type !== "null") ||
-    (row.summary_info_type !== "blob" && row.summary_info_type !== "null"),
+    (includeThreadDetails && row.summary_info_type !== "blob" && row.summary_info_type !== "null"),
   );
   if (unsupportedStorage.length > 0 && !input.allowPartial) {
     throw incompletePageError("UNSUPPORTED_SCHEMA", "a selected message uses an unsupported SQLite body storage class", unsupportedStorage.length);
@@ -703,7 +724,9 @@ async function materialize(input: {
   }
   const decodedById = new Map<number, DecodeResult>();
   undecoded.forEach((row, index) => decodedById.set(row.rowid, decoded[index]));
-  const editedWithSummary = input.rows.filter((row) => sqliteIntegerIsPositive(row.date_edited) && row.summary_info);
+  const editedWithSummary = includeThreadDetails
+    ? input.rows.filter((row) => sqliteIntegerIsPositive(row.date_edited) && row.summary_info)
+    : [];
   if (editedWithSummary.length) {
     try {
       editMetadata = await input.decoder.decodeEditMetadata(
@@ -733,17 +756,17 @@ async function materialize(input: {
       skipped_count: bodyFailures + editFailures,
     });
   }
-  const reactions = loadReactions(
+  const reactions = includeThreadDetails ? loadReactions(
     input.request,
     input.contacts,
     input.chatIds,
     input.frozen.max_message_id,
     input.rows.map((row) => row.guid),
     input.allowPartial,
-  );
-  const replyGuids = userRows
+  ) : { byParent: new Map<string, ReactionRow[]>(), partialParents: new Set<string>(), skipped: 0 };
+  const replyGuids = includeReplies ? userRows
     .map((row) => row.reply_to_guid)
-    .filter((guid): guid is string => Boolean(guid));
+    .filter((guid): guid is string => Boolean(guid)) : [];
   const replyRows = resolveUniqueMessageGuids(input.request, replyGuids, input.frozen.max_message_id);
   const missingReplies = replyGuids.filter((guid) => !replyRows.has(guid));
   if (missingReplies.length > 0 && !input.allowPartial) {
@@ -763,7 +786,7 @@ async function materialize(input: {
   for (const row of input.rows) {
     const timestamp = appleTimestampToIso(row.date);
     const service = serviceFamily(row.service);
-    if (row.item_type !== 0 || row.is_system_message !== 0) {
+    if (systemRow(row)) {
       events.push({
         event_type: systemType(row),
         timestamp,
@@ -781,7 +804,7 @@ async function materialize(input: {
     const retracted = sqliteIntegerIsPositive(row.date_retracted);
     const storageUnsupported = (row.text_type !== "text" && row.text_type !== "null") ||
       (row.attributed_body_type !== "blob" && row.attributed_body_type !== "null") ||
-      (row.summary_info_type !== "blob" && row.summary_info_type !== "null");
+      (includeThreadDetails && row.summary_info_type !== "blob" && row.summary_info_type !== "null");
     const nativeText = retracted ? null : populatedMessageText(row.text);
     const decode = decodedById.get(row.rowid);
     const text = retracted ? undefined : nativeText ?? (decode?.status === "decoded" ? decode.text : undefined);
@@ -816,9 +839,9 @@ async function materialize(input: {
           ? { state: "unknown" as const, count: null, timestamps: [] }
           : { state: input.request.capabilities.edits, count: 0, timestamps: [] };
     const bodyPartial = Boolean(storageUnsupported || (row.attributed_body && !retracted && !nativeText && decode?.status !== "decoded"));
-    const editPartial = Boolean(sqliteIntegerIsPositive(row.date_edited) && row.summary_info && editResult?.status !== "decoded");
+    const editPartial = includeThreadDetails && Boolean(sqliteIntegerIsPositive(row.date_edited) && row.summary_info && editResult?.status !== "decoded");
     const relationshipPartial = !sender.complete || reactions.partialParents.has(row.guid) ||
-      Boolean(row.reply_to_guid && !replyRows.has(row.reply_to_guid));
+      Boolean(includeReplies && row.reply_to_guid && !replyRows.has(row.reply_to_guid));
     const replyRowid = row.reply_to_guid ? replyRows.get(row.reply_to_guid) : undefined;
     const event: TimelineEvent = {
       event_type: retracted ? "retraction" : "message",
@@ -832,9 +855,9 @@ async function materialize(input: {
       // message, and empty lists are the default and are left out.
       ...(textStatus !== "decoded" ? { text_status: textStatus } : {}),
       ...(retracted ? { retraction: { state: "retracted" as const, at: appleTimestampToIso(row.date_retracted) } } : {}),
-      ...(edit.timestamps.length > 0 || (edit.count ?? 0) > 0 ? { edit } : {}),
+      ...(includeThreadDetails && (edit.timestamps.length > 0 || (edit.count ?? 0) > 0) ? { edit } : {}),
       ...(currentReactions.length ? { reactions: currentReactions } : {}),
-      receipt: receiptFor(row, input.request),
+      ...(includeThreadDetails ? { receipt: receiptFor(row, input.request) } : {}),
       ...(!retracted && attachments.get(row.rowid)?.length ? { attachments: attachments.get(row.rowid) } : {}),
       ...(row.reply_to_guid && replyRowid
         ? { reply_to_message_id: replyRowid }
@@ -853,6 +876,9 @@ async function materialize(input: {
 
 export async function getConversationEvents(input: {
   context: DatabaseContext;
+  snapshot?: DatabaseRequest;
+  includeSourceGuids?: boolean;
+  details?: "thread" | "replies";
   contacts: UnifiedContactResolver;
   decoder: MessageTextDecoder;
   chatIds: number[];
@@ -872,8 +898,9 @@ export async function getConversationEvents(input: {
   asOf: string;
   hasMore: boolean;
   nextCursor: string | null;
+  sourceGuids?: ReadonlyMap<number, string>;
 }> {
-  const request = input.context.request();
+  const request = input.snapshot ?? input.context.request();
   const budget = makeBudget(30_000, 50_000);
   try {
     if (input.aroundMessage && input.cursor) {
@@ -940,6 +967,7 @@ export async function getConversationEvents(input: {
           frozen,
           allowPartial: input.allowPartial,
           includeAttachmentPaths: input.includeAttachmentPaths,
+          details: input.details,
         });
     const textBytes = materialized.events.reduce(
       (total, event) => total + (event.text ? Buffer.byteLength(event.text, "utf8") : 0),
@@ -966,6 +994,133 @@ export async function getConversationEvents(input: {
       asOf: watermarkToken(frozen),
       hasMore,
       nextCursor,
+      ...(input.includeSourceGuids ? { sourceGuids: new Map(selected.map((row) => [row.rowid, row.guid])) } : {}),
+    };
+  } finally {
+    if (!input.snapshot) request.close();
+  }
+}
+
+export async function listUnreadMessages(input: {
+  context: DatabaseContext;
+  contacts: UnifiedContactResolver;
+  decoder: MessageTextDecoder;
+  chatId?: number;
+  senderHandles?: string[];
+  bounds: DateBounds;
+  limit: number;
+  cursor?: string;
+  privacy: PrivacyMode;
+}): Promise<{
+  messages: Array<TimelineEvent & { chat_ids?: number[]; chat_id?: number }>;
+  warnings: Warning[];
+  asOf: string;
+  hasMore: boolean;
+  nextCursor: string | null;
+}> {
+  const request = input.context.request();
+  const budget = makeBudget(30_000, 50_000);
+  try {
+    const columns = request.capabilities.tables.message ?? [];
+    if (!columns.includes("is_read") && !columns.includes("date_read")) {
+      throw new ImessageMcpError("UNSUPPORTED_SCHEMA", "Messages schema has no read-state fields", {
+        capability: "read_state", state: "unavailable",
+      });
+    }
+    const chatIds = input.chatId === undefined ? undefined : conversationChatIds(request, input.chatId);
+    const handles = input.senderHandles && [...new Set(input.senderHandles.map(normalizeHandle))].sort();
+    const hash = createHash("sha256").update(JSON.stringify({
+      tool: "list_unread_messages", chatIds, handles, bounds: input.bounds,
+    })).digest("hex").slice(0, 24);
+    const sortDate = appleTimestampSortSql("m.date");
+    const where = [
+      "m.ROWID <= ?",
+      "m.is_from_me = 0",
+      rowPredicate(request, ["message"]),
+      `COALESCE(${columnSql(request, "message", "m", "is_read", "0")}, 0) = 0`,
+      `COALESCE(${columnSql(request, "message", "m", "date_read", "0")}, 0) <= 0`,
+    ];
+    const bindings: unknown[] = [request.asOf.max_message_id];
+    appendDateBounds(input.bounds, where, bindings);
+    if (chatIds) {
+      where.push(`EXISTS (SELECT 1 FROM chat_message_join j WHERE j.message_id = m.ROWID AND j.chat_id IN (${placeholders(chatIds)}))`);
+      bindings.push(...chatIds);
+    }
+    if (handles) {
+      request.db.function("mcp_normalize_handle", { deterministic: true }, normalizeHandle);
+      where.push(handles.length ? `m.handle_id IN (
+        SELECT ROWID FROM handle WHERE LENGTH(CAST(id AS BLOB)) <= ${MAX_RELATED_VALUE_BYTES}
+        AND mcp_normalize_handle(id) IN (${placeholders(handles)})
+      )` : "0");
+      bindings.push(...handles);
+    }
+    if (input.cursor) {
+      const decoded = decodeCursor("page", input.cursor) as unknown as ConversationCursor;
+      if (decoded.query_hash !== hash || !Number.isSafeInteger(decoded.before_rowid) || decoded.before_rowid <= 0) {
+        throw new ImessageMcpError("INVALID_INPUT", "cursor does not match this unread query");
+      }
+      let date: number | bigint;
+      try {
+        date = sqliteIntegerBinding(sqliteIntegerToken(decoded.before_date, "unread cursor timestamp"));
+      } catch {
+        throw new ImessageMcpError("INVALID_INPUT", "cursor contains an invalid unread position");
+      }
+      assertFrozenTraversal(parseWatermark(decoded.frozen), request.asOf);
+      where.push(`(${sortDate} < ? OR (${sortDate} = ? AND m.ROWID < ?))`);
+      bindings.push(date, date, decoded.before_rowid);
+    }
+    // Rank message rows, never membership rows. The payload and metadata reads
+    // below operate only on the selected page in this same live snapshot.
+    const ranked = request.db.prepare(
+      `SELECT m.ROWID AS rowid FROM message m WHERE ${where.join(" AND ")}
+       ORDER BY ${sortDate} DESC, m.ROWID DESC LIMIT ?`,
+    ).safeIntegers().all(...bindings, input.limit + 1) as Array<{ rowid: bigint }>;
+    request.guard(budget, ranked.length);
+    const asOf = watermarkToken(request.asOf);
+    if (ranked.length === 0) return { messages: [], warnings: [], asOf, hasMore: false, nextCursor: null };
+
+    const hasMore = ranked.length > input.limit;
+    const ids = ranked.slice(0, input.limit).map((row) => row.rowid);
+    const idsSql = placeholders(ids);
+    const source = `WITH scoped_messages AS (
+        SELECT j.message_id, ${chatServiceSelect(request)} AS service_name
+        FROM chat_message_join j JOIN chat c ON c.ROWID = j.chat_id
+        WHERE j.message_id IN (${idsSql}) GROUP BY j.message_id
+      )`;
+    const from = `FROM message m
+      LEFT JOIN scoped_messages scoped ON scoped.message_id = m.ROWID
+      LEFT JOIN handle h ON h.ROWID = m.handle_id
+      ${hasColumn(request, "message", "other_handle") ? "LEFT JOIN handle oh ON oh.ROWID = m.other_handle" : ""}
+      WHERE m.ROWID IN (${idsSql}) ORDER BY ${sortDate} DESC, m.ROWID DESC`;
+    const selectedBindings = [...ids, ...ids];
+    const aggregate = input.privacy === "aggregate";
+    if (!aggregate) {
+      assertSelectedSourceBudget(request, [{ sql: `${source} SELECT ${sourceLengthSelect(request)} ${from}`, bindings: selectedBindings }]);
+    }
+    const rows = validateMessageRows(request.db.prepare(
+      `${source} SELECT ${aggregate ? aggregateSelect(request) : baseSelect(request)} ${from}`,
+    ).all(...selectedBindings) as MessageRow[]);
+    const oldest = rows.at(-1);
+    const nextCursor = hasMore && oldest ? encodeCursor("page", {
+      frozen: request.asOf, query_hash: hash, before_date: oldest.date, before_rowid: oldest.rowid,
+    }) : null;
+    if (aggregate) return {
+      messages: rows.map((row) => ({
+        event_type: "message", timestamp: null, service_family: serviceFamily(row.service), direction: "incoming", row_status: "complete",
+      })),
+      warnings: [], asOf, hasMore, nextCursor,
+    };
+
+    registerConversationTopology(request);
+    const memberships = rows.map((row) => membershipFields(messageConversationIds(request, row.rowid)));
+    const { events, warnings } = await materialize({
+      rows, request, contacts: input.contacts, decoder: input.decoder, chatIds: [], frozen: request.asOf,
+      allowPartial: true, includeAttachmentPaths: false, details: "inbox",
+    });
+    request.guard(budget);
+    return {
+      messages: events.map((event, index) => ({ ...event, ...memberships[index] })),
+      warnings, asOf, hasMore, nextCursor,
     };
   } finally {
     request.close();

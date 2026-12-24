@@ -2,13 +2,14 @@ import { execFile } from "node:child_process";
 import {
   mkdir, mkdtemp, readdir, readFile, realpath, stat, symlink, truncate, utimes, writeFile,
 } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
 import { deflateSync } from "node:zlib";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ATTACHMENT_LIMITS, readAttachmentContent, stripJpegMetadata, sweepAttachmentTemp } from "../src/attachments.js";
-import { cacheDirectory } from "../src/cache.js";
+
+vi.mock("node:os", { spy: true });
 
 const execFileAsync = promisify(execFile);
 
@@ -166,12 +167,13 @@ beforeEach(async () => {
   home = await mkdtemp(path.join(tmpdir(), "imessage-mcp-home-"));
   attachmentsRoot = path.join(home, "Library/Messages/Attachments");
   await mkdir(attachmentsRoot, { recursive: true });
-  // Every test passes its own tempRoot explicitly so the suite never touches
-  // this machine's real ~/Library/Caches/imessage-mcp (the production default).
+  // Explicit temp roots and the default cache root stay under the fixture home.
+  vi.mocked(homedir).mockReturnValue(home);
   tempRoot = path.join(home, "cache-tmp");
 });
 
 afterEach(async () => {
+  vi.mocked(homedir).mockReset();
   // Best-effort cleanup; the OS temp dir is periodically reaped regardless.
   await execFileAsync("rm", ["-rf", home]).catch(() => {});
 });
@@ -713,7 +715,7 @@ describe("attachment temp directory", () => {
     const file = path.join(dir, "note.png");
     await writeFile(file, makeSmallPng());
 
-    const defaultTempRoot = path.join(cacheDirectory(), "tmp");
+    const defaultTempRoot = path.join(home, "Library/Caches/imessage-mcp/tmp");
     const result = await readAttachmentContent(
       record({ filename: file, mime_type: "image/png", uti: "public.png" }),
       { home, attachmentsRoot },

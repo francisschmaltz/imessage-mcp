@@ -9,9 +9,10 @@ import { registerTools, type ToolRuntime } from "../src/server.js";
 
 const TOOL_TITLES: Record<string, string> = {
   analyze_communication: "Analyze communication",
-  get_attachment: "Get attachment",
   get_conversation: "Get conversation",
   list_conversations: "List conversations",
+  list_unread_messages: "List unread messages",
+  search_messages_semantic: "Search messages by meaning",
   resolve_contact: "Resolve contact",
   search_messages: "Search messages",
   server_status: "Server status",
@@ -122,10 +123,11 @@ describe("tool titles and output schemas", () => {
 describe("strict client error validation (#79)", () => {
   const argumentsByTool: Record<string, Record<string, unknown>> = {
     server_status: {}, resolve_contact: { query: "Synthetic Person" },
-    list_conversations: {}, get_conversation: { chat_id: 1 },
+    list_conversations: {}, list_unread_messages: {}, get_conversation: { chat_id: 1 },
     search_messages: { query: "synthetic" },
+    search_messages_semantic: { query: "synthetic" },
     analyze_communication: { metric: "message_count" },
-    get_attachment: { attachment_id: 1 }, sync_messages: {},
+    sync_messages: {},
   };
 
   it.each(["AMBIGUOUS_CONTACT", "INVALID_INPUT", "INDEX_BUILDING", "DATABASE_UNAVAILABLE", "UNSUPPORTED_SCHEMA", "DECODE_FAILED"] as const)(

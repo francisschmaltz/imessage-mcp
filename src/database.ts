@@ -384,6 +384,7 @@ export class DatabaseContext {
   // The search index builds on its own connection so its long read snapshot
   // never blocks the requests tool calls open on the query connection.
   private indexConnection: Database.Database | null = null;
+  private semanticConnection: Database.Database | null = null;
   private cachedWatermark: Watermark;
   private closed = false;
 
@@ -429,35 +430,36 @@ export class DatabaseContext {
     }
   }
 
-  request(options: { connection?: "query" | "index" } = {}): DatabaseRequest {
+  request(options: { connection?: "query" | "index" | "semantic" } = {}): DatabaseRequest {
     if (this.closed) throw new ImessageMcpError("DATABASE_UNAVAILABLE", "database context is closed");
     const connection = options.connection === "index"
       ? (this.indexConnection ??= openReadonlyDatabase(this.canonicalPath))
-      : this.queryConnection;
-    this.assertFileIdentity();
-    this.assertSchemaVersion();
-    const dataVersion = this.observedDataVersion();
-    const knownWatermark = dataVersion === this.cachedWatermark.data_version
-      ? this.cachedWatermark
-      : undefined;
-    const request = new DatabaseRequest(
-      connection,
-      this.capabilities,
-      dataVersion,
-      knownWatermark,
-    );
-    try {
+      : options.connection === "semantic"
+        ? (this.semanticConnection ??= openReadonlyDatabase(this.canonicalPath))
+        : this.queryConnection;
+    // Retry once if Messages commits before we can verify the snapshot.
+    for (let attempt = 0; attempt < 2; attempt += 1) {
       this.assertFileIdentity();
       this.assertSchemaVersion();
-      if (this.observedDataVersion() !== dataVersion) {
-        throw new ImessageMcpError("DATABASE_CHANGED", "database changed while the server was establishing its read snapshot");
+      const dataVersion = this.observedDataVersion();
+      const knownWatermark = dataVersion === this.cachedWatermark.data_version
+        ? this.cachedWatermark
+        : undefined;
+      const request = new DatabaseRequest(connection, this.capabilities, dataVersion, knownWatermark);
+      let verified = false;
+      try {
+        this.assertFileIdentity();
+        this.assertSchemaVersion();
+        verified = this.observedDataVersion() === dataVersion;
+      } finally {
+        if (!verified) request.close();
       }
-    } catch (error) {
-      request.close();
-      throw error;
+      if (verified) {
+        if (!knownWatermark) this.cachedWatermark = { ...request.asOf };
+        return request;
+      }
     }
-    if (!knownWatermark) this.cachedWatermark = { ...request.asOf };
-    return request;
+    throw new ImessageMcpError("DATABASE_CHANGED", "database changed while the server was establishing its read snapshot");
   }
 
   currentWatermark(): Watermark {
@@ -480,6 +482,7 @@ export class DatabaseContext {
     if (this.closed) return;
     this.closed = true;
     this.indexConnection?.close();
+    this.semanticConnection?.close();
     this.queryConnection.close();
     this.observer.close();
   }

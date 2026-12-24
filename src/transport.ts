@@ -345,11 +345,14 @@ export async function startHttp(runtime: ToolRuntime): Promise<void> {
 
   try {
     await new Promise<void>((resolve, reject) => {
-      const onError = () => reject(new ImessageMcpError("DATABASE_UNAVAILABLE", "HTTP transport could not bind its loopback port"));
+      const { bind_address, port, privacy_ceiling } = runtime.config;
+      const onError = () => reject(new ImessageMcpError("DATABASE_UNAVAILABLE", `HTTP transport could not bind ${bind_address}:${port}`));
       server.once("error", onError);
-      server.listen(runtime.config.port, "127.0.0.1", () => {
+      server.listen(port, bind_address, () => {
         server.off("error", onError);
-        process.stderr.write(JSON.stringify({ transport: "http", status: "ready", host: "loopback", port: runtime.config.port, privacy: runtime.config.privacy_ceiling }) + "\n");
+        const address = server.address();
+        const bound = address && typeof address === "object" ? address : { address: bind_address, port };
+        process.stderr.write(JSON.stringify({ transport: "http", status: "ready", host: bound.address, port: bound.port, privacy: privacy_ceiling }) + "\n");
         resolve();
       });
     });

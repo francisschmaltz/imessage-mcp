@@ -23,6 +23,10 @@ try {
   if (installed.name !== expected.name || installed.version !== expected.version) {
     throw new Error("installed artifact identity differs from the release checkout");
   }
+  execFileSync(process.execPath, [path.join(repository, "scripts", "check-native-dependencies.mjs"), path.join(root, "node_modules")], {
+    cwd: repository,
+    stdio: "inherit",
+  });
   execFileSync(process.execPath, [path.join(repository, "node_modules", "vitest", "vitest.mjs"), "run", "--config", "vitest.e2e.config.ts"], {
     cwd: repository,
     stdio: "inherit",

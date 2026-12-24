@@ -4,12 +4,25 @@ this file follows [keep a changelog](https://keepachangelog.com/en/1.1.0/), and 
 
 ## unreleased
 
+### added
+
+- Page through live incoming unread messages, including attachment-only messages, without changing their read state.
+- Search on Apple Silicon with ordinary questions in full privacy mode. Combine exact phrases and local semantic matches, use contact names and nicknames, and return verified messages, nearby thread context, and attachment IDs. A relevant message can come from another participant in the named person's conversation.
+- Allow an explicit `--bind 0.0.0.0` for authenticated HTTP on a private network. Loopback remains the default.
+
 ### changed
 
 - return times in the call's `timezone`, or this Mac's by default, with a UTC offset: `2026-11-24T21:30:00-05:00` instead of `2026-11-25T02:30:00.000Z`. Evening messages now carry the same date the filters use, including in redacted mode. Code that expects a trailing `Z` or sorts times as text must parse them instead.
 
+### removed
+
+- Remove the `get_attachment` tool. Conversation and search results still include attachment metadata according to their privacy mode.
+
 ### fixed
 
+- Keep exact keyword evidence when overlapping semantic search windows reach the match limit.
+- Retry once if a concurrent Messages write interrupts opening a read snapshot.
+- Resolve duplicate Contacts cards that share a phone number and a clipped given name with the same surname.
 - keep an international number apart from a US number with the same ten digits. `+6591234567` no longer matches `+16591234567`. Ten digits without a plus still mean a US number.
 - explain how to read further when a trimmed result was opened around a message, which has no cursor.
 - describe the aggregate `conversation_count` as a count of the current page.

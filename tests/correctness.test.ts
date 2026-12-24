@@ -220,12 +220,59 @@ describe("2.0 data and query core", () => {
     if (merged.status === "unique") expect(merged.contact.handles).toHaveLength(2);
   });
 
+  it("uses the fuller name for clipped cards that share the same normalized phone", () => {
+    const phone = "+12025550115";
+    const cards = [
+      { identifier: "long", name: "Marcelline Wren", phones: ["(202) 555-0115"], emails: ["full@example.test"] },
+      { identifier: "short4", name: "Marc Wren", phones: [phone], emails: ["clipped@example.test"] },
+      { identifier: "short5", name: "Marce Wren", phones: ["+1 202 555 0115"], emails: [] },
+    ];
+    const contact = {
+      name: "Marcelline Wren",
+      handles: [phone, "clipped@example.test", "full@example.test"],
+    };
+    for (const source of [cards, [...cards].reverse()]) {
+      const resolver = new UnifiedContactResolver(true, source);
+      expect(resolver.nameForHandle("202-555-0115")).toBe(contact.name);
+      expect(resolver.resolve("202-555-0115")).toEqual({ status: "unique", contact: { ...contact, match: "exact_handle" } });
+      expect(resolver.resolve("Marc")).toEqual({ status: "unique", contact: { ...contact, match: "partial_name" } });
+    }
+  });
+
+  it("keeps conflicting expansions of a clipped name on a shared phone ambiguous", () => {
+    const phone = "+12025550116";
+    const resolver = new UnifiedContactResolver(true, [
+      { identifier: "short", name: "Alex Frost", phones: [phone], emails: [] },
+      { identifier: "first", name: "Alexander Frost", phones: [phone], emails: [] },
+      { identifier: "second", name: "Alexandra Frost", phones: [phone], emails: [] },
+    ]);
+    expect(resolver.nameForHandle(phone)).toBeNull();
+    for (const query of [phone, "Alex"]) {
+      const result = resolver.resolve(query);
+      expect(result.status).toBe("ambiguous");
+      if (result.status === "ambiguous") expect(result.candidates).toHaveLength(3);
+    }
+  });
+
+  it("requires a shared normalized phone to merge clipped names", () => {
+    const email = "shared@example.test";
+    const resolver = new UnifiedContactResolver(true, [
+      { identifier: "full", name: "Marcelline Wren", phones: ["+12025550117"], emails: [email] },
+      { identifier: "short", name: "Marc Wren", phones: ["+12025550118"], emails: [email] },
+    ]);
+    expect(resolver.nameForHandle(email)).toBeNull();
+    expect(resolver.resolve(email).status).toBe("ambiguous");
+    expect(resolver.resolve("Marc").status).toBe("ambiguous");
+  });
+
   it("keeps two people who share a landline apart", () => {
     const resolver = new UnifiedContactResolver(true, [
       { identifier: "a", name: "Pat Lee", phones: ["+1 555 222 0000"], emails: [] },
       { identifier: "b", name: "Jo Lee", phones: ["+1 555 222 0000"], emails: [] },
     ]);
     expect(resolver.resolve("Lee").status).toBe("ambiguous");
+    expect(resolver.resolve("+15552220000").status).toBe("ambiguous");
+    expect(resolver.nameForHandle("+15552220000")).toBeNull();
   });
 
   it("keeps international phone identities distinct", () => {
@@ -356,6 +403,35 @@ describe("2.0 data and query core", () => {
       next.close();
     } finally {
       isolatedContext.close();
+      isolated.cleanup();
+    }
+  });
+
+  it("retries a read snapshot when a writer commits during its setup", () => {
+    const isolated = createFixture();
+    const writer = new Database(isolated.databasePath);
+    writer.pragma("journal_mode = WAL");
+    const isolatedContext = new DatabaseContext(isolated.databasePath, "live");
+    const insert = writer.prepare("INSERT INTO message(ROWID, guid, text, handle_id, date, is_from_me) VALUES (999, 'new-row', 'new commit', 1, 0, 0)");
+    const pragma = Database.prototype.pragma;
+    let dataVersionReads = 0;
+    const observe = vi.spyOn(Database.prototype, "pragma").mockImplementation(function (this: Database, name, options) {
+      // Commit just before the observer verifies the first pinned snapshot.
+      if (name === "data_version" && ++dataVersionReads === 2) insert.run();
+      return pragma.call(this, name, options);
+    });
+    try {
+      const request = isolatedContext.request();
+      try {
+        expect(request.asOf.max_message_id).toBe(999);
+        expect(request.db.prepare("SELECT text FROM message WHERE ROWID = 999").pluck().get()).toBe("new commit");
+      } finally {
+        request.close();
+      }
+    } finally {
+      observe.mockRestore();
+      isolatedContext.close();
+      writer.close();
       isolated.cleanup();
     }
   });

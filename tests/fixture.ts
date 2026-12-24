@@ -250,6 +250,26 @@ export function createFixture(): Fixture {
   };
 }
 
+export function createUnreadFixture(): Fixture {
+  const fixture = createFixture();
+  const writer = new Database(fixture.databasePath);
+  try {
+    writer.exec(`
+      UPDATE message SET is_read = 1 WHERE ROWID = 20;
+      UPDATE message SET date_read = date WHERE ROWID = 19;
+      UPDATE message SET date = (SELECT date FROM message WHERE ROWID = 7) WHERE ROWID = 8;
+      UPDATE message SET is_from_me = 0, handle_id = 1 WHERE ROWID = 11;
+      INSERT INTO chat_message_join(chat_id, message_id, message_date)
+      SELECT 2, ROWID, date FROM message WHERE ROWID = 1;
+      INSERT INTO chat_message_join(chat_id, message_id, message_date)
+      SELECT 3, ROWID, date FROM message WHERE ROWID = 1;
+    `);
+  } finally {
+    writer.close();
+  }
+  return fixture;
+}
+
 export function createMinimalSchemaFixture(): Fixture {
   const fixture = createFixture();
   const db = new Database(fixture.databasePath);

@@ -4,6 +4,7 @@ import type { PrivacyMode } from "./contracts.js";
 import { ImessageMcpError } from "./errors.js";
 
 export type TransportKind = "stdio" | "http";
+export type HttpBindAddress = "127.0.0.1" | "0.0.0.0";
 
 export interface RuntimeConfig {
   database_path: string;
@@ -11,6 +12,7 @@ export interface RuntimeConfig {
   contacts_mode: "live" | "none";
   privacy_ceiling: PrivacyMode;
   transport: TransportKind;
+  bind_address: HttpBindAddress;
   port: number;
 }
 
@@ -47,6 +49,7 @@ export function runtimeConfig(input: {
   contacts?: string;
   privacy?: string;
   transport: TransportKind;
+  bind?: string;
   port?: number;
 }): RuntimeConfig {
   if (process.platform !== "darwin") {
@@ -67,6 +70,13 @@ export function runtimeConfig(input: {
       "copied databases cannot be paired with this Mac's live Contacts; use handles with --contacts none",
     );
   }
+  const bind = input.bind ?? "127.0.0.1";
+  if (bind !== "127.0.0.1" && bind !== "0.0.0.0") {
+    throw new ImessageMcpError("INVALID_INPUT", "bind address must be 127.0.0.1 or 0.0.0.0");
+  }
+  if (input.bind !== undefined && input.transport !== "http") {
+    throw new ImessageMcpError("INVALID_INPUT", "--bind requires --transport http");
+  }
   const port = input.port ?? 3000;
   if (!Number.isInteger(port) || port < 1 || port > 65535) {
     throw new ImessageMcpError("INVALID_INPUT", "port must be an integer between 1 and 65535");
@@ -77,6 +87,7 @@ export function runtimeConfig(input: {
     contacts_mode: selection.sourceMode === "live" && contactsRaw !== "none" ? "live" : "none",
     privacy_ceiling: parsePrivacy(input.privacy ?? process.env.IMESSAGE_PRIVACY, input.transport === "http" ? "redacted" : "full"),
     transport: input.transport,
+    bind_address: bind,
     port,
   };
 }

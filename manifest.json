@@ -69,6 +69,10 @@
       "description": "Search messages by substring, exact text, token, or phrase."
     },
     {
+      "name": "search_messages_semantic",
+      "description": "Search message text by meaning and return live evidence and conversation context. Requires full privacy."
+    },
+    {
       "name": "get_conversation",
       "description": "Read a conversation with edits, reactions, receipts, replies, and attachments."
     },
@@ -77,8 +81,8 @@
       "description": "Find conversations by contact, service, kind, reply state, or date."
     },
     {
-      "name": "get_attachment",
-      "description": "Show one attachment: images with metadata removed, text files as text."
+      "name": "list_unread_messages",
+      "description": "Page through live unread incoming messages, including attachments, without changing read state."
     },
     {
       "name": "sync_messages",
@@ -145,5 +149,5 @@
       "required": false
     }
   },
-  "long_description": "Lets Claude search and read the iMessage, SMS, MMS, and RCS history already stored in Messages on your Mac: find messages, read conversations with edits and reactions, see photos with location data removed, follow new messages, and answer counts and response-time questions. It cannot send, edit, or delete messages. Everything runs locally; there are no accounts or telemetry. Claude needs Full Disk Access to read Messages."
+  "long_description": "Lets Claude search and read the iMessage, SMS, MMS, and RCS history already stored in Messages on your Mac: find messages, read conversations with edits and reactions, see attachment details, follow new messages, and answer counts and response-time questions. It cannot send, edit, or delete messages. Everything runs locally; there are no accounts or telemetry. Claude needs Full Disk Access to read Messages."
 }

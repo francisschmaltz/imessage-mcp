@@ -1,8 +1,8 @@
 // End-to-end suite for imessage-mcp 3.0: launches the real built server (stdio
 // and HTTP) against synthetic fixture databases and drives it with the actual
 // MCP client SDK, the way a real client would. Never points at the user's own
-// Messages/Contacts: every server this file launches gets `--database
-// <fixture copy>` and `--contacts none`.
+// Messages/Contacts: every server gets a synthetic `--database` and contacts
+// are disabled or loaded from a temporary synthetic home.
 //
 // Behavioral tool calls check the success or error envelope against the
 // advertised wire schema, independently of SDK discovery/cache state.
@@ -12,7 +12,8 @@
 import { execFileSync, spawn, spawnSync, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
 import { once } from "node:events";
-import { existsSync, mkdtempSync, readdirSync, readFileSync, copyFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, copyFileSync, rmSync, writeFileSync } from "node:fs";
+import { request as httpRequest } from "node:http";
 import { createServer as createNetServer } from "node:net";
 import { homedir, tmpdir } from "node:os";
 import path from "node:path";
@@ -22,7 +23,7 @@ import { Client, StreamableHTTPClientTransport, type ClientOptions } from "@mode
 import { SKILLS_EXTENSION_ID, SkillsClient } from "@modelcontextprotocol/client/ext/skills";
 import { StdioClientTransport } from "@modelcontextprotocol/client/stdio";
 import Database from "../src/sqlite.js";
-import { appleNanoseconds, createFixture, type Fixture } from "./fixture.js";
+import { appleNanoseconds, createFixture, createUnreadFixture, type Fixture } from "./fixture.js";
 import { callToolWithContract } from "./wire-tool-contract.js";
 
 // ---------------------------------------------------------------------------
@@ -36,6 +37,7 @@ const serverRoot = process.env.IMESSAGE_E2E_PACKAGE_ROOT
   ? path.resolve(process.env.IMESSAGE_E2E_PACKAGE_ROOT) : repoRoot;
 const binPath = path.join(serverRoot, "bin", "imessage-mcp.js");
 const cliDistPath = path.join(serverRoot, "dist", "cli.js");
+const semanticPreload = new URL("fixtures/stub-semantic-embedding.mjs", import.meta.url).href;
 
 if (!existsSync(cliDistPath)) {
   throw new Error(
@@ -48,11 +50,12 @@ const packageVersion = (JSON.parse(readFileSync(path.join(repoRoot, "package.jso
 
 const TOOL_NAMES = [
   "analyze_communication",
-  "get_attachment",
   "get_conversation",
   "list_conversations",
+  "list_unread_messages",
   "resolve_contact",
   "search_messages",
+  "search_messages_semantic",
   "server_status",
   "sync_messages",
 ].sort();
@@ -120,10 +123,11 @@ function baseEnv(extra: Record<string, string | undefined> = {}): Record<string,
 
 async function connectStdio(
   args: string[], envExtra: Record<string, string | undefined> = {}, clientOptions?: ClientOptions,
+  nodeArgs: string[] = [],
 ): Promise<Client> {
   const transport = new StdioClientTransport({
     command: process.execPath,
-    args: [binPath, ...args],
+    args: [...nodeArgs, binPath, ...args],
     cwd: serverRoot,
     env: baseEnv(envExtra),
     stderr: "pipe",
@@ -180,9 +184,9 @@ function structuredError(result: { structuredContent?: unknown; isError?: boolea
   return structured!.error;
 }
 
-async function freePort(): Promise<number> {
+async function freePort(bindAddress = "127.0.0.1"): Promise<number> {
   const server = createNetServer();
-  server.listen(0, "127.0.0.1");
+  server.listen(0, bindAddress);
   await once(server, "listening");
   const address = server.address();
   if (!address || typeof address !== "object") throw new Error("failed to allocate a free TCP port");
@@ -192,31 +196,41 @@ async function freePort(): Promise<number> {
   return port;
 }
 
-async function waitForHttpReady(child: ChildProcessWithoutNullStreams): Promise<void> {
+async function waitForHttpReady(child: ChildProcessWithoutNullStreams): Promise<{ host: string; port: number; privacy: string }> {
   const stderr = child.stderr;
   let buffered = "";
-  await new Promise<void>((resolve, reject) => {
-    const timeout = setTimeout(() => reject(new Error(`HTTP server did not report ready in time; stderr: ${buffered.slice(-2000)}`)), 15_000);
-    const onExit = () => {
+  return new Promise((resolve, reject) => {
+    const cleanup = () => {
       clearTimeout(timeout);
+      stderr.off("data", onData);
+      child.off("exit", onExit);
+      stderr.resume();
+    };
+    const timeout = setTimeout(() => {
+      cleanup();
+      reject(new Error(`HTTP server did not report ready in time; stderr: ${buffered.slice(-2000)}`));
+    }, 15_000);
+    const onExit = () => {
+      cleanup();
       reject(new Error(`HTTP server exited before becoming ready; stderr: ${buffered.slice(-2000)}`));
     };
-    child.once("exit", onExit);
-    stderr.on("data", (chunk: Buffer) => {
+    const onData = (chunk: Buffer) => {
       buffered += chunk.toString("utf8");
-      if (!buffered.includes('"status":"ready"')) return;
-      clearTimeout(timeout);
-      child.off("exit", onExit);
-      resolve();
-    });
+      const ready = buffered.split("\n").slice(0, -1).find((line) => line.includes('"status":"ready"'));
+      if (!ready) return;
+      cleanup();
+      resolve(JSON.parse(ready));
+    };
+    child.once("exit", onExit);
+    stderr.on("data", onData);
   });
 }
 
-async function connectHttp(databasePath: string, clientOptions?: ClientOptions): Promise<Client> {
+async function connectHttp(databasePath: string, clientOptions?: ClientOptions, nodeArgs: string[] = []): Promise<Client> {
   const port = await freePort();
   const token = randomToken();
   const child = trackChild(spawn(process.execPath, [
-    binPath, "--transport", "http", "--port", String(port),
+    ...nodeArgs, binPath, "--transport", "http", "--port", String(port),
     "--database", databasePath, "--contacts", "none", "--privacy", "full",
   ], {
     cwd: serverRoot,
@@ -252,10 +266,11 @@ function membershipCalls(allowPartial = false): Array<[string, Record<string, un
     ["server_status", {}],
     ["resolve_contact", { query: "+15550000001" }],
     ["list_conversations", { limit: 50 }],
+    ["list_unread_messages", { limit: 50 }],
     ["get_conversation", { chat_id: 4, limit: 200, allow_partial: allowPartial }],
     ["search_messages", { query: "hello literal", mode: "substring", limit: 50, allow_partial: allowPartial }],
+    ["search_messages_semantic", { query: "hello" }],
     ["analyze_communication", { metric: "message_count", scope: "global" }],
-    ["get_attachment", { attachment_id: 1 }],
     ["sync_messages", { limit: 50 }],
   ];
 }
@@ -348,6 +363,70 @@ describe("stdio handshake", () => {
   });
 });
 
+describe("live unread inbox", () => {
+  it.each(["stdio", "http"] as const)("reads current flags and pages canonical messages over %s", async (pipe) => {
+    const fixture = trackFixture(createUnreadFixture());
+    const client = pipe === "stdio"
+      ? await connectStdio(["--database", fixture.databasePath, "--contacts", "none"])
+      : await connectHttp(fixture.databasePath);
+    const read = (args: Record<string, unknown> = {}) => callToolWithContract(client, {
+      name: "list_unread_messages", arguments: { timezone: "UTC", ...args },
+    });
+    const ids = (data: Record<string, unknown>) => (data.messages as Array<{ message_id: number }>).map((row) => row.message_id);
+    const first = await read({ limit: 5 });
+    expect(ids(structuredData(first))).toEqual([12, 10, 9, 8, 7]);
+    const page = (first.structuredContent as { page: { next_cursor: string; has_more: boolean } }).page;
+    expect(page.has_more).toBe(true);
+    expect(structuredData(first).messages).toEqual(expect.arrayContaining([expect.objectContaining({
+      message_id: 7, chat_id: 4, direction: "incoming", text_status: "absent",
+      attachments: [{ attachment_id: 1, filename: "photo.png", mime_type: "image/png", bytes: 1234 }],
+    })]));
+    const second = structuredData(await read({ limit: 5, cursor: page.next_cursor }));
+    expect(ids(second)).toEqual([6, 5, 1]);
+    const shared = (second.messages as Array<{ message_id: number }>)[2];
+    expect(shared).toMatchObject({ chat_ids: [1, 3] });
+    expect(shared).not.toHaveProperty("chat_id");
+    const filtered = structuredData(await read({ chat_id: 2, contact: "+15550000001", date_from: "2026-03-08", date_to: "2026-03-08" }));
+    expect(ids(filtered)).toEqual([1]);
+    expect(ids(structuredData(await read({ chat_id: 4, contact: "+15550000002" })))).toEqual([7]);
+
+    const redacted = structuredData(await read({ privacy_mode: "redacted" }));
+    expect(redacted.messages).toContainEqual(expect.objectContaining({
+      message_id: 7, timestamp: "2026-03-09", sender: expect.objectContaining({ handle: expect.stringMatching(/^\[masked:/u) }),
+      attachments: [{ attachment_id: 1, mime_type: "image/png", bytes: 1234 }],
+    }));
+    expect(JSON.stringify(redacted)).not.toMatch(/photo\.png|thread reply|\+15550000002/u);
+    expect(structuredData(await read({ privacy_mode: "aggregate" }))).toMatchObject({ unread_count: 8 });
+
+    const writer = new Database(fixture.databasePath);
+    try {
+      writer.exec("UPDATE message SET is_read = 1 WHERE ROWID = 7; UPDATE message SET date_read = 0 WHERE ROWID = 19;");
+    } finally {
+      writer.close();
+    }
+    expect(ids(structuredData(await read()))).toEqual([19, 12, 10, 9, 8, 6, 5, 1]);
+    expect(structuredError(await read({ cursor: page.next_cursor })).reason).toBe("DATABASE_CHANGED");
+  });
+
+  it.each(["is_read", "date_read", null] as const)("uses %s when it is the only read-state field", async (remaining) => {
+    const fixture = trackFixture(createUnreadFixture());
+    const writer = new Database(fixture.databasePath);
+    try {
+      if (remaining !== "is_read") writer.exec("ALTER TABLE message DROP COLUMN is_read");
+      if (remaining !== "date_read") writer.exec("ALTER TABLE message DROP COLUMN date_read");
+    } finally {
+      writer.close();
+    }
+    const client = await connectStdio(["--database", fixture.databasePath, "--contacts", "none"]);
+    const result = await callToolWithContract(client, { name: "list_unread_messages", arguments: { limit: 1 } });
+    if (remaining === null) {
+      expect(structuredError(result).reason).toBe("UNSUPPORTED_SCHEMA");
+    } else {
+      expect(structuredData(result).messages).toEqual([expect.objectContaining({ message_id: remaining === "is_read" ? 19 : 20 })]);
+    }
+  });
+});
+
 describe("server-provided workflow skills", () => {
   it.each([
     ["stdio", "2025-11-25"],
@@ -406,6 +485,7 @@ describe("tool outputs at every privacy mode", () => {
       ["server_status", {}],
       ["resolve_contact", { query: "+15550000001" }],
       ["list_conversations", { limit: 10 }],
+      ["list_unread_messages", { limit: 10 }],
       ["get_conversation", { chat_id: chatId, around_message_id: messageId, limit: 10 }],
       ["search_messages", { query: "hello", mode: "substring", limit: 10 }],
       ["analyze_communication", { metric: "message_count", scope: "global" }],
@@ -441,7 +521,7 @@ describe("tool outputs at every privacy mode", () => {
     // this checks the per-tool data shapes rather than banning those words outright.
     for (const raw of allResults) {
       const data = (raw as { data?: Record<string, unknown> }).data ?? {};
-      for (const key of ["conversations", "events", "results", "changes"]) {
+      for (const key of ["conversations", "events", "messages", "results", "changes"]) {
         expect(data[key], `aggregate data.${key} must not be a per-record array`).toBeUndefined();
       }
     }
@@ -459,8 +539,8 @@ describe("shared conversation memberships over MCP", () => {
     const sharedFixture = trackFixture(createFixture());
     addSharedMembership(sharedFixture.databasePath);
     const connect = async (databasePath: string): Promise<Client> => transport === "stdio"
-      ? connectStdio(["--database", databasePath, "--contacts", "none"])
-      : connectHttp(databasePath);
+      ? connectStdio(["--database", databasePath, "--contacts", "none"], { NODE_OPTIONS: `--import=${semanticPreload}` })
+      : connectHttp(databasePath, undefined, ["--import", semanticPreload]);
     const baselineClient = await connect(baselineFixture.databasePath);
     const baselineCounts = structuredData(await callToolWithContract(baselineClient, {
       name: "analyze_communication", arguments: { metric: "message_count", scope: "global" },
@@ -486,7 +566,6 @@ describe("shared conversation memberships over MCP", () => {
       expect(results.get("get_conversation")!.events).toEqual(unrelatedEvents);
       expect(results.get("analyze_communication")!.overall).toEqual(baselineCounts);
       assertSharedSearch(results.get("search_messages")!);
-      expect(results.get("get_attachment")?.content).toBe("metadata");
       expect(results.get("sync_messages")?.cursor).toMatch(/^im3_sync_/u);
 
       // Sharing a message must not merge the rest of either conversation.
@@ -499,12 +578,13 @@ describe("shared conversation memberships over MCP", () => {
       }
     }
 
-    // get_attachment has no per-call privacy override and requires full;
-    // aggregate coverage uses the other tools here and all tools in the bundle
-    // test below, whose startup privacy ceiling exercises that restriction.
     const aggregateResults: unknown[] = [];
-    for (const [name, args] of membershipCalls(true).filter(([name]) => name !== "get_attachment")) {
+    for (const [name, args] of membershipCalls(true)) {
       const result = await callToolWithContract(client, { name, arguments: { ...args, privacy_mode: "aggregate" } });
+      if (name === "search_messages_semantic") {
+        expect(structuredError(result).reason).toBe("PRIVACY_RESTRICTED");
+        continue;
+      }
       structuredData(result);
       aggregateResults.push(result);
     }
@@ -515,30 +595,246 @@ describe("shared conversation memberships over MCP", () => {
   });
 });
 
-// ---------------------------------------------------------------------------
-// 3. get_attachment: metadata at full, restricted below full
-// ---------------------------------------------------------------------------
-
-describe("get_attachment", () => {
-  it("returns not_downloaded metadata for the fixture attachment at full privacy", async () => {
+describe("semantic search over MCP", () => {
+  it.each(["stdio", "http"] as const)("returns verified same-chat evidence and attachment context over %s", async (transport) => {
     const fixture = trackFixture(createFixture());
-    const client = await connectStdio(["--database", fixture.databasePath, "--contacts", "none"]);
-    // attachment_id 1 is attached to message 7 in the fixture; its filename
-    // points at a path that does not exist on this machine.
-    const data = structuredData(await callToolWithContract(client, { name: "get_attachment", arguments: { attachment_id: 1 } })) as {
-      content: string;
-      reason?: string;
+    const writer = new Database(fixture.databasePath);
+    try {
+      for (const [id, chat, time, text] of [
+        [30, 1, "2026-04-08T12:01:00Z", "A rainstorm started when we left the market"],
+        [31, 1, "2026-04-08T12:02:00Z", null],
+        [32, 1, "2026-04-08T12:04:00Z", "We found an umbrella in the trunk"],
+        [33, 3, "2026-04-08T12:05:00Z", "That umbrella is broken"],
+        [34, 1, "2026-04-07T12:05:00Z", "I left my umbrella on the shelf"],
+      ] as const) {
+        const date = appleNanoseconds(time);
+        writer.prepare("INSERT INTO message(ROWID,guid,text,handle_id,date,is_from_me,service) VALUES (?,?,?,1,?,0,'iMessage')")
+          .run(id, `wire-semantic-${id}`, text, date);
+        writer.prepare("INSERT INTO chat_message_join(chat_id,message_id,message_date,index_state) VALUES (?,?,?,0)").run(chat, id, date);
+      }
+      writer.exec("INSERT INTO message_attachment_join(message_id, attachment_id) VALUES (31, 1)");
+    } finally {
+      writer.close();
+    }
+
+    const client = transport === "stdio"
+      ? await connectStdio(["--database", fixture.databasePath, "--contacts", "none"], { NODE_OPTIONS: `--import=${semanticPreload}` })
+      : await connectHttp(fixture.databasePath, undefined, ["--import", semanticPreload]);
+    const args = { query: "How did we stay dry in the downpour?", date_from: "2026-04-08", date_to: "2026-04-08", timezone: "UTC" };
+    const search = async (extra: Record<string, unknown> = {}) => structuredData(await callToolWithContract(client, {
+      name: "search_messages_semantic", arguments: { ...args, ...extra },
+    })) as {
+      index_status: { state: string; last_successful_refresh: string | null };
+      results: Array<{ chat_id: number; matched_messages: Array<{ message_id: number }>; context: Array<{ message_id: number; attachments?: Array<{ attachment_id: number }> }> }>;
     };
-    expect(data.content).toBe("metadata");
-    expect(data.reason).toBe("not_downloaded");
+    const deadline = Date.now() + 5_000;
+    let data = await search();
+    while (data.index_status.state === "building" && Date.now() < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, 25));
+      data = await search();
+    }
+    expect(data.index_status).toMatchObject({ state: "ready", last_successful_refresh: expect.any(String) });
+    expect(data.results.flatMap((hit) => hit.matched_messages.map((event) => event.message_id)).sort((a, b) => a - b)).toEqual([30, 32, 33]);
+    const scoped = await search({ chat_id: 1 });
+    expect(scoped.results).toHaveLength(1);
+    expect(scoped.results[0].matched_messages.map(({ message_id }) => message_id)).toEqual([30, 32]);
+    expect(scoped.results[0].context).toEqual([expect.objectContaining({ message_id: 31, attachments: [expect.objectContaining({ attachment_id: 1 })] })]);
   });
 
-  it("is PRIVACY_RESTRICTED when the server's privacy ceiling is below full", async () => {
+  it("grounds a named subject across duplicate cards and keeps explicit sender filters", async () => {
     const fixture = trackFixture(createFixture());
-    const client = await connectStdio(["--database", fixture.databasePath, "--contacts", "none", "--privacy", "redacted"]);
-    const error = structuredError(await callToolWithContract(client, { name: "get_attachment", arguments: { attachment_id: 1 } }));
-    expect(error.reason).toBe("PRIVACY_RESTRICTED");
+    const addressBook = path.join(fixture.directory, "Library", "Application Support", "AddressBook");
+    mkdirSync(addressBook, { recursive: true });
+    const contacts = new Database(path.join(addressBook, "AddressBook-v22.abcddb"));
+    try {
+      contacts.exec(`
+        CREATE TABLE Z_PRIMARYKEY (Z_ENT INTEGER, Z_NAME TEXT);
+        CREATE TABLE ZABCDRECORD (
+          Z_PK INTEGER, Z_ENT INTEGER, ZUNIQUEID TEXT, ZLINKID TEXT, ZTITLE TEXT,
+          ZFIRSTNAME TEXT, ZMIDDLENAME TEXT, ZLASTNAME TEXT, ZSUFFIX TEXT,
+          ZORGANIZATION TEXT, ZNICKNAME TEXT
+        );
+        CREATE TABLE ZABCDPHONENUMBER (ZOWNER INTEGER, ZFULLNUMBER TEXT);
+        CREATE TABLE ZABCDEMAILADDRESS (ZOWNER INTEGER, ZADDRESS TEXT);
+        INSERT INTO Z_PRIMARYKEY VALUES (1, 'ABCDContact');
+        INSERT INTO ZABCDRECORD (Z_PK,Z_ENT,ZUNIQUEID,ZFIRSTNAME,ZLASTNAME,ZNICKNAME) VALUES
+          (1,1,'synthetic-alex','Alex','Vale','Allie'), (2,1,'synthetic-rowan','Rowan','Vale',NULL),
+          (3,1,'synthetic-alexandra','Alexandra','Lake',NULL),
+          (4,1,'synthetic-alex-full','Alexandra','Vale',NULL);
+        INSERT INTO ZABCDPHONENUMBER VALUES
+          (1,'+1 (555) 000-0001'), (2,'+15550000002'), (3,'+15550000009'), (4,'+15550000001');
+      `);
+    } finally {
+      contacts.close();
+    }
+
+    const writer = new Database(fixture.databasePath);
+    try {
+      const insert = writer.prepare(`INSERT INTO message(ROWID,guid,text,handle_id,date,is_from_me,service)
+        VALUES (?,?,?,?,?,0,(SELECT service_name FROM chat WHERE ROWID=?))`);
+      const joinMessage = writer.prepare("INSERT INTO chat_message_join(chat_id,message_id,message_date,index_state) VALUES (?,?,?,0)");
+      for (const [id, chat, handle, time, text] of [
+        [30, 3, 3, "2025-08-15T09:01:00Z", "The umbrella stand needs repairs."],
+        [31, 5, 2, "2025-08-15T09:02:00Z", "The umbrella stand needs repairs."],
+        [32, 3, 3, "2025-08-15T09:03:00Z", "Alexandra is running late."],
+        [40, 4, 1, "2025-08-14T10:01:00Z", "The umbrella stand needs repairs."],
+        [41, 4, 1, "2025-08-14T10:02:00Z", "Hang on"],
+        [42, 4, 1, "2025-08-14T10:03:00Z", "Won't budge"],
+        [43, 4, 1, "2025-08-14T10:04:00Z", "Got the wrench"],
+        [44, 4, 1, "2025-08-14T10:05:00Z", "Wait"],
+        [45, 4, 1, "2025-08-14T10:06:00Z", "Almost"],
+        [46, 4, 1, "2025-08-14T10:07:00Z", "Here"],
+        [47, 4, 1, "2025-08-14T10:08:00Z", null],
+        [48, 4, 2, "2025-08-14T13:12:00Z", "Alex got it standing upright again after the rainstorm."],
+        [49, 4, 1, "2025-08-14T13:13:00Z", "The umbrella stand is fixed and won't wobble again."],
+        [50, 4, 1, "2025-08-20T10:01:00Z", "I put the kettle on."],
+        [51, 4, 2, "2025-08-20T12:01:00Z", "Alex found the rainstorm lantern in the shed."],
+        [52, 5, 2, "2025-08-20T12:02:00Z", "Alex found the rainstorm lantern in the shed."],
+        // Two full vector windows separated by a bucket boundary, but close
+        // enough that their live context pages overlap at the attachment.
+        [60, 4, 1, "2025-08-21T10:19:00Z", "That downpour was loud."],
+        [61, 4, 1, "2025-08-21T10:20:00Z", "Hang on."],
+        [62, 4, 1, "2025-08-21T10:21:00Z", "Try the latch."],
+        [63, 4, 1, "2025-08-21T10:22:00Z", "It's stuck."],
+        [64, 4, 1, "2025-08-21T10:23:00Z", "I'll try again."],
+        [65, 4, 1, "2025-08-21T10:24:00Z", "The shelf is clear."],
+        [66, 4, 1, "2025-08-21T10:25:00Z", "I'll check the cabinet."],
+        [67, 4, 1, "2025-08-21T10:26:00Z", "I found the rainstorm lantern."],
+        [68, 4, 1, "2025-08-21T10:27:00Z", null],
+        [69, 4, 1, "2025-08-21T10:30:00Z", "The downpour's getting louder."],
+        [70, 4, 1, "2025-08-21T10:31:00Z", "I'll shut the window."],
+        [71, 4, 1, "2025-08-21T10:32:00Z", "Try the button."],
+        [72, 4, 1, "2025-08-21T10:33:00Z", "It needs batteries."],
+        [73, 4, 1, "2025-08-21T10:34:00Z", "Check the top drawer."],
+        [74, 4, 1, "2025-08-21T10:35:00Z", "These will fit."],
+        [75, 4, 1, "2025-08-21T10:36:00Z", "I'll put them in."],
+        [76, 4, 1, "2025-08-21T10:37:00Z", "The rainstorm lantern works."],
+      ] as const) {
+        const date = appleNanoseconds(time);
+        insert.run(id, `wire-hybrid-${id}`, text, handle, date, chat);
+        joinMessage.run(chat, id, date);
+      }
+      writer.exec("INSERT INTO message_attachment_join(message_id, attachment_id) VALUES (47,1), (68,1)");
+    } finally {
+      writer.close();
+    }
+
+    // The server only pairs Contacts with the account's Messages path. Scope
+    // both account lookups, keeping the explicit fixture path as a second guard.
+    const messagesDir = path.join(fixture.directory, "Library", "Messages");
+    mkdirSync(messagesDir, { recursive: true });
+    const databasePath = path.join(messagesDir, "chat.db");
+    copyFileSync(fixture.databasePath, databasePath);
+    const scopedHome = path.join(fixture.directory, "scope-synthetic-home.mjs");
+    writeFileSync(scopedHome, `
+      import { syncBuiltinESMExports } from "node:module";
+      import os from "node:os";
+      const fixtureHome = ${JSON.stringify(fixture.directory)};
+      const userInfo = os.userInfo;
+      os.homedir = () => fixtureHome;
+      os.userInfo = (...args) => ({ ...userInfo(...args), homedir: fixtureHome });
+      syncBuiltinESMExports();
+    `);
+    const client = await connectStdio(
+      ["--database", databasePath, "--contacts", "live", "--privacy", "full"],
+      { IMESSAGE_WARM_SEARCH: "1", IMESSAGE_CACHE: "0" },
+      undefined,
+      ["--import", scopedHome, "--import", semanticPreload],
+    );
+    const readStatus = async () => structuredData(await callToolWithContract(client, {
+      name: "server_status", arguments: {},
+    }));
+    await expect.poll(readStatus, { timeout: 10_000 }).toMatchObject({
+      contacts: { state: "available", count: 4 },
+      semantic_index: { state: "ready" },
+    });
+    const contact = structuredData(await callToolWithContract(client, {
+      name: "resolve_contact", arguments: { query: "+15550000001" },
+    }));
+    expect(contact).toMatchObject({
+      status: "unique",
+      contact: { name: "Alexandra Vale", match: "exact_handle" },
+    });
+
+    type SearchEvent = {
+      message_id: number;
+      timestamp: string;
+      sender: { name: string | null };
+      attachments?: Array<{ attachment_id: number }>;
+    };
+    const search = async (args: Record<string, unknown>) => structuredData(await callToolWithContract(client, {
+      name: "search_messages_semantic", arguments: args,
+    })) as {
+      results: Array<{ chat_id: number; matched_messages: SearchEvent[]; context: SearchEvent[] }>;
+    };
+    const result = await search({ query: "Did Alexandra ever repair the umbrella stand?" });
+    expect(result.results[0]?.chat_id).toBe(4);
+    const evidenceIds = result.results.flatMap((hit) => hit.matched_messages.map((event) => event.message_id));
+    expect(evidenceIds.filter((id) => id >= 30 && id <= 32)).toEqual([]);
+    const target = result.results.filter((hit) => hit.chat_id === 4);
+    expect(target.flatMap((hit) => hit.matched_messages)).toEqual(expect.arrayContaining([
+      expect.objectContaining({ message_id: 40, sender: expect.objectContaining({ name: "Alexandra Vale" }) }),
+      expect.objectContaining({ message_id: 48, sender: expect.objectContaining({ name: "Rowan Vale" }) }),
+      expect.objectContaining({ message_id: 49, sender: expect.objectContaining({ name: "Alexandra Vale" }) }),
+    ]));
+    const burst = target.find((hit) => hit.matched_messages.some((event) => event.message_id === 40))!;
+    expect([...burst.matched_messages, ...burst.context].map((event) => event.message_id))
+      .toEqual(expect.arrayContaining([41, 42, 43, 44, 45, 46]));
+    expect(burst.context).toEqual(expect.arrayContaining([
+      expect.objectContaining({ message_id: 47, attachments: [expect.objectContaining({ attachment_id: 1 })] }),
+    ]));
+    for (const hit of result.results) {
+      expect(hit.matched_messages.length + hit.context.length).toBeLessThanOrEqual(15);
+      for (const events of [hit.matched_messages, hit.context]) {
+        const times = events.map(({ timestamp }) => Date.parse(timestamp));
+        expect(times).toEqual([...times].sort((a, b) => a - b));
+      }
+    }
+
+    const reportQuery = {
+      query: "Did Allie find the rainstorm lantern?", date_from: "2025-08-20", date_to: "2025-08-20", timezone: "UTC",
+    };
+    const reports = await search(reportQuery);
+    expect(reports.results.map((hit) => hit.chat_id)).toEqual([4]);
+    expect(reports.results[0]?.matched_messages).toEqual(expect.arrayContaining([
+      expect.objectContaining({ message_id: 51, sender: expect.objectContaining({ name: "Rowan Vale" }) }),
+    ]));
+
+    const strict = await search({ ...reportQuery, contact: "Alex Vale" });
+    expect(strict.results).toEqual([]);
+    const otherChat = await search({ ...reportQuery, chat_id: 5 });
+    expect(otherChat.results).toEqual([]);
+
+    const capped = await search({ ...reportQuery, date_from: "2025-08-21", date_to: "2025-08-21" });
+    expect(capped.results.map((hit) => hit.chat_id)).toEqual([4]);
+    const [merged] = capped.results;
+    const matchedIds = merged.matched_messages.map(({ message_id }) => message_id);
+    const contextIds = merged.context.map(({ message_id }) => message_id);
+    expect(matchedIds).toHaveLength(8);
+    expect(matchedIds).toEqual(expect.arrayContaining([67, 76]));
+    expect(matchedIds).toEqual([...matchedIds].sort((a, b) => a - b));
+    expect(contextIds).toEqual([...contextIds].sort((a, b) => a - b));
+    const eventIds = [...matchedIds, ...contextIds];
+    expect(eventIds.length).toBeLessThanOrEqual(15);
+    expect(new Set(eventIds).size).toBe(eventIds.length);
+    expect(merged.context).toEqual(expect.arrayContaining([
+      expect.objectContaining({ message_id: 68, attachments: [expect.objectContaining({ attachment_id: 1 })] }),
+    ]));
   });
+});
+
+// ---------------------------------------------------------------------------
+// 3. Former attachment tool
+// ---------------------------------------------------------------------------
+
+it.each(["stdio", "http"] as const)("rejects cached get_attachment calls over %s", async (transport) => {
+  const fixture = trackFixture(createFixture());
+  const client = transport === "http"
+    ? await connectHttp(fixture.databasePath)
+    : await connectStdio(["--database", fixture.databasePath, "--contacts", "none"]);
+
+  await expect(client.callTool({ name: "get_attachment", arguments: { attachment_id: 1 } }))
+    .rejects.toThrow("Tool get_attachment not found");
 });
 
 // ---------------------------------------------------------------------------
@@ -659,44 +955,62 @@ describe("unreadable database", () => {
 // ---------------------------------------------------------------------------
 
 describe("http transport", () => {
-  it("rejects requests without the token or with a foreign Origin before parsing the body, and serves an authenticated client", async () => {
+  it.each([
+    { bind: undefined, host: "127.0.0.1" },
+    { bind: "0.0.0.0", host: "0.0.0.0" },
+  ])("binds $host, checks the token and authority before parsing, and serves an authenticated client", async ({ bind, host }) => {
     const fixture = trackFixture(createFixture());
-    const port = await freePort();
+    const port = await freePort(host);
     const token = randomToken();
+    const tokenFile = path.join(fixture.directory, "http-token");
+    writeFileSync(tokenFile, token, { mode: 0o600 });
 
-    const child = trackChild(spawn(process.execPath, [
+    const args = [
       binPath,
       "--transport", "http",
       "--port", String(port),
       "--database", fixture.databasePath,
       "--contacts", "none",
-    ], {
+      ...(bind ? ["--bind", bind] : []),
+    ];
+    const options = {
       cwd: serverRoot,
-      env: baseEnv({ IMESSAGE_API_TOKEN: token }),
-      stdio: ["ignore", "ignore", "pipe"],
-    }));
-    await waitForHttpReady(child);
+      env: baseEnv({
+        IMESSAGE_API_TOKEN: undefined,
+        IMESSAGE_API_TOKEN_FILE: tokenFile,
+        IMESSAGE_ALLOWED_HOSTS: "127.0.0.1,mini.example",
+        IMESSAGE_ALLOWED_ORIGINS: "client.example",
+        IMESSAGE_PRIVACY: undefined,
+      }),
+    };
+    const child = trackChild(spawn(process.execPath, args, { ...options, stdio: ["ignore", "ignore", "pipe"] }));
+    expect(await waitForHttpReady(child)).toMatchObject({ host, port, privacy: "redacted" });
+
+    if (bind) {
+      const conflict = spawnSync(process.execPath, args, { ...options, encoding: "utf8", timeout: 15_000 });
+      expect(conflict.status).toBe(1);
+      expect(conflict.stderr).toContain(`HTTP transport could not bind ${host}:${port}`);
+    }
 
     const url = new URL(`http://127.0.0.1:${port}/mcp`);
-    const invalidJsonBody = "{ this is not valid json";
-
-    const unauthenticated = await fetch(url, {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: invalidJsonBody,
+    // The Fetch implementation controls Host. Send the test header via node:http.
+    const malformedRequest = (headers: Record<string, string> = {}) => new Promise<number | undefined>((resolve, reject) => {
+      const request = httpRequest(url, {
+        method: "POST",
+        headers: { "content-type": "application/json", ...headers },
+      }, (response) => {
+        response.resume();
+        resolve(response.statusCode);
+      });
+      request.once("error", reject);
+      request.end("{ this is not valid json");
     });
-    expect(unauthenticated.status, "a missing token must be rejected before the body is parsed").toBe(401);
-
-    const foreignOrigin = await fetch(url, {
-      method: "POST",
-      headers: {
-        authorization: `Bearer ${token}`,
-        "content-type": "application/json",
-        origin: "https://evil.example",
-      },
-      body: invalidJsonBody,
-    });
-    expect(foreignOrigin.status, "a foreign Origin must be rejected before the body is parsed").toBe(403);
+    const authorization = `Bearer ${token}`;
+    expect(await malformedRequest()).toBe(401);
+    expect(await malformedRequest({ authorization: `Bearer ${randomToken()}` })).toBe(401);
+    expect(await malformedRequest({ authorization, host: "foreign.example" })).toBe(403);
+    expect(await malformedRequest({ authorization, origin: "https://foreign.example" })).toBe(403);
+    expect(await malformedRequest({ authorization, host: "mini.example", origin: "https://client.example" })).toBe(400);
 
     const transport = new StreamableHTTPClientTransport(url, {
       authProvider: { token: async () => token },
@@ -705,6 +1019,18 @@ describe("http transport", () => {
     await client.connect(transport);
     const tools = await client.listTools();
     expect(tools.tools.map((tool) => tool.name).sort()).toEqual(TOOL_NAMES);
+    const semantic = await callToolWithContract(client, {
+      name: "search_messages_semantic", arguments: { query: "a synthetic paraphrase" },
+    });
+    expect(structuredError(semantic).reason).toBe("PRIVACY_RESTRICTED");
+  });
+
+  it.each(["::", "localhost", "192.0.2.1", "127.0.0.1:3000"])("rejects invalid bind address %s", (address) => {
+    const rejected = spawnSync(process.execPath, [binPath, "--transport", "http", "--bind", address], {
+      cwd: serverRoot, env: baseEnv(), encoding: "utf8", timeout: 15_000,
+    });
+    expect(rejected.status).toBe(1);
+    expect(JSON.parse(rejected.stderr)).toMatchObject({ reason: "INVALID_INPUT", message: "bind address must be 127.0.0.1 or 0.0.0.0" });
   });
 });
 
@@ -901,7 +1227,7 @@ describe("mcpb bundle", () => {
     throw new Error(`IMESSAGE_E2E_REQUIRE_BUNDLE is set but ${bundlePath} does not exist`);
   }
   const testName = hasBundle
-    ? "unzips cleanly, ships no native binaries or sources, and reads a shared-membership archive at every privacy default"
+    ? "unzips cleanly, ships only reviewed native dependencies, and reads a shared-membership archive at every privacy default"
     : `unzips cleanly, ships no native binaries or sources, and reads a shared-membership archive at every privacy default (skipped: no bundle at ${bundlePath}; run npm run build:mcpb first)`;
 
   it.skipIf(!hasBundle)(testName, async () => {
@@ -922,7 +1248,18 @@ describe("mcpb bundle", () => {
 
     const allFiles = listFilesRecursive(root);
     expect(allFiles.some((file) => file.includes("better-sqlite3")), "bundle must not carry better-sqlite3").toBe(false);
-    expect(allFiles.some((file) => file.endsWith(".node")), "bundle must not carry native .node files").toBe(false);
+    execFileSync(process.execPath, [path.join(repoRoot, "scripts", "check-native-dependencies.mjs"), root, "--desktop"]);
+    if (process.arch === "arm64") {
+      execFileSync(process.execPath, ["--input-type=module", "-e", `
+        import { DatabaseSync } from 'node:sqlite';
+        import { load } from 'sqlite-vec';
+        await import('@huggingface/transformers');
+        const db = new DatabaseSync(':memory:', { allowExtension: true });
+        load(db);
+        db.prepare('SELECT vec_version()').get();
+        db.close();
+      `], { cwd: root, env: { ...process.env, NODE_PATH: "", ORT_DISABLE_TELEMETRY: "1" } });
+    }
 
     interface Manifest {
       server: { entry_point: string; mcp_config: { command: string; args: string[] } };
@@ -945,7 +1282,7 @@ describe("mcpb bundle", () => {
         command: manifest.server.mcp_config.command,
         args: [...args, "--database", fixture.databasePath, "--contacts", "none"],
         cwd: root,
-        env: baseEnv(),
+        env: baseEnv({ NODE_OPTIONS: `--import=${semanticPreload}` }),
         stderr: "pipe",
       });
       const client = trackClient(new Client({ name: "imessage-mcp-e2e-bundle", version: "1.0.0" }));
@@ -955,7 +1292,7 @@ describe("mcpb bundle", () => {
       expect(tools.tools.map((tool) => tool.name).sort()).toEqual(TOOL_NAMES);
       for (const [name, args] of membershipCalls()) {
         const result = await callToolWithContract(client, { name, arguments: args });
-        if (name === "get_attachment" && privacy !== "full") {
+        if (name === "search_messages_semantic" && privacy !== "full") {
           expect(structuredError(result).reason).toBe("PRIVACY_RESTRICTED");
         } else {
           const data = structuredData(result);

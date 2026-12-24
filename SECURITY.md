@@ -16,8 +16,8 @@ Use [GitHub private vulnerability reporting](https://github.com/anipotts/imessag
 
 - **Read only.** `chat.db` and the AddressBook databases are opened read-only with `query_only`. There is no write statement, no AppleScript, no Messages or Contacts automation, and no tool that sends, edits, reacts, or marks anything read.
 - **The boundary is Full Disk Access.** macOS decides whether the app that launched the server can read Messages. The server reads nothing that app could not read directly, and it cannot grant itself access.
-- **Network.** stdio by default. The only outbound request is the optional version check, an anonymous GET to `registry.npmjs.org/imessage-mcp/latest` whose response is validated as a version string and bounded in size; `IMESSAGE_UPDATE_CHECK=0` turns it off.
-- **HTTP transport.** Binds to 127.0.0.1 only, authenticates the bearer token and checks Host and Origin before reading a request body, and bounds request and response sizes. It is meant for private access through Tailscale Serve. Public exposure and Tailscale Funnel are unsupported.
+- **Network.** stdio by default. Outbound requests are the optional version check at `registry.npmjs.org/imessage-mcp/latest` and downloads for the pinned public semantic model from Hugging Face. Queries and message content stay on the Mac during embedding. `IMESSAGE_UPDATE_CHECK=0` disables the version check.
+- **HTTP transport.** Binds to `127.0.0.1` by default. This private fork accepts an explicit `--bind 0.0.0.0` when a private encrypted network or HTTPS provides remote access and network rules restrict reachability to the intended clients. Either bind address requires bearer authentication and checks Host and Origin before reading a request body. Request and response sizes are bounded. Public exposure and Tailscale Funnel are unsupported.
 
 ## The search index cache
 
@@ -31,19 +31,15 @@ The index holds decoded message text, so it is encrypted on disk:
 - **Limit:** with only a few active conversations, the key rests on rows a single counterparty's devices also hold. The cache protects against other local processes and stale backups, not against someone who holds that thread and can already read this file.
 - `IMESSAGE_CACHE=0` keeps the index in memory. Deleting the directory is always safe.
 
+The semantic index keeps vectors, source references, and refresh progress in a separate cache file with the same encryption and permissions. A restored checkpoint must match the archive and keyword change history. The tools verify evidence against the live conversation before returning it.
+
 ## Attachments
 
-`get_attachment` serves files the sender chose, so it is bounded:
-
-- **Full mode only.** It works only at the `full` privacy ceiling.
-- **Path confinement.** The path must resolve, after symlinks, inside `~/Library/Messages/Attachments`.
-- **Size limits.** Files above 25 MB, and images above 50 megapixels, are refused before any decoding.
-- **Images.** They are converted by `/usr/bin/sips`, run without a shell under one 10-second deadline. The result is capped at 1600 px on the long edge, and every EXIF, XMP, ICC, IPTC, and comment segment is removed, including GPS coordinates.
-- **Text.** Text files return at most 64 KB. Anything else returns metadata only; no PDF or document parser runs.
+Tools return attachment metadata from the Messages database. In full mode that metadata can include the ID, basename, MIME type, and byte count. Redacted results omit filenames and paths.
 
 ## Untrusted content
 
-All message text, names, handles, group titles, URLs, filenames, and attachment text are archival data written by other people. The server tells clients so in its MCP instructions and marks every tool read-only. That reduces prompt-injection risk; it does not remove it. Clients should keep tool results separate from instructions and confirm any action influenced by them.
+All message text, names, handles, group titles, URLs, and filenames are archival data written by other people. The server tells clients so in its MCP instructions and marks every tool read-only. That reduces prompt-injection risk; it does not remove it. Clients should keep tool results separate from instructions and confirm any action influenced by them.
 
 ## Contacts
 

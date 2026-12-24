@@ -4,7 +4,7 @@ import path from "node:path";
 import Database, { sqliteCheckpointAvailable } from "./sqlite.js";
 import type { PrivacyMode, ServiceFamily, Warning, Watermark } from "./contracts.js";
 import { serviceFamily } from "./contracts.js";
-import type { UnifiedContactResolver } from "./contacts.js";
+import { normalizeHandle, type UnifiedContactResolver } from "./contacts.js";
 import type { DatabaseContext, DatabaseRequest } from "./database.js";
 import { assertFrozenTraversal, parseWatermark, watermarkToken } from "./database.js";
 import type { MessageTextDecoder } from "./decoder.js";
@@ -21,6 +21,7 @@ import {
   archiveIdentity,
   identityRows,
   CHANGE_LOG_SQL,
+  MAX_RETAINED_CHANGES,
   diffRowStates,
   metaValue,
   newLogId,
@@ -67,6 +68,49 @@ export interface SearchHit {
   attachment_filenames?: string[];
   relevance?: number;
   row_status: "complete" | "partial";
+}
+
+export interface SemanticSourceRow {
+  messageId: number;
+  guid: string;
+  chatIds: number[];
+  text: string;
+  textDigest: string;
+  // Exact Apple epoch nanoseconds, already normalized by the keyword index.
+  date: string;
+  timestamp: string | null;
+  handle: string | null;
+  isFromMe: boolean;
+}
+
+export interface SemanticSearchScope {
+  bounds: DateBounds;
+  chatId?: number;
+  chatIds?: number[];
+  handles?: string[];
+  fromMe?: boolean;
+}
+
+export interface SemanticSourceGeneration {
+  databaseId: string;
+  logId: string;
+  latestSeq: number;
+  latestToken: string;
+  oldestSeq: number;
+  maxMessageId: number;
+  partial: boolean;
+}
+
+export interface SemanticSourceCursor {
+  databaseId: string;
+  logId: string;
+  seq: number;
+  token: string;
+}
+
+interface SemanticSourcePage {
+  rows: SemanticSourceRow[];
+  nextMessageId: number | null;
 }
 
 interface SourceRow {
@@ -116,6 +160,12 @@ const CHECKPOINT_INTERVAL_MS = 5 * 60 * 1000;
 const ROW_STATE_CHUNK = 2_000;
 const BUILD_STEP_MS = 40;
 const SOURCE_BATCH_BYTES = 8 * MIB;
+// A projected page copies at most this many text bytes per row. The semantic
+// model applies a smaller token limit when it forms embedding windows.
+const SEMANTIC_TEXT_BYTES = 8 * 1024;
+const SEMANTIC_TEXT_SQL = `CAST(SUBSTR(CAST(text AS BLOB), 1, ${SEMANTIC_TEXT_BYTES}) AS TEXT)`;
+const SEMANTIC_DATE_SQL = "CAST(date AS TEXT)";
+const SEMANTIC_FINGERPRINT_SQL = `mcp_semantic_fingerprint(guid, ${SEMANTIC_DATE_SQL}, conversation_ids, text, handle, is_from_me)`;
 const MAX_INDEX_TEXT_BYTES = 3 * MIB;
 const MAX_INDEX_BLOB_BYTES = MAX_ATTRIBUTED_BODY_BYTES;
 const ESTIMATED_BYTES_PER_ROW = 224;
@@ -172,6 +222,15 @@ function hashValue(hash: ReturnType<typeof createHash>, value: unknown): void {
     hash.update(`\0${typeof value === "string" ? "s" : "v"}${Buffer.byteLength(text, "utf8")}\0`);
     hash.update(text);
   }
+}
+
+// This additive table is also initialized when restoring a checkpoint made
+// before semantic search. Public sync cursors keep their original log ID.
+function initializeSemanticChanges(index: Database.Database): void {
+  index.exec(`CREATE TABLE IF NOT EXISTS semantic_changes (
+    seq INTEGER PRIMARY KEY AUTOINCREMENT, message_id INTEGER NOT NULL, token TEXT NOT NULL
+  )`);
+  if (!metaValue(index, "semantic_log_id")) setMetaValue(index, "semantic_log_id", newLogId());
 }
 
 // Fingerprints everything a search row is derived from, in the caller's read
@@ -571,6 +630,7 @@ export class MemorySearchIndex {
       for (const row of db.prepare("SELECT chat_ids, hash FROM signature_conversation").all() as Array<{ chat_ids: string; hash: string }>) {
         conversations.set(row.chat_ids, row.hash);
       }
+      initializeSemanticChanges(db);
       this.trigram = Boolean(db.prepare("SELECT 1 AS present FROM sqlite_master WHERE name = 'message_trigram'").get());
       this.index = db;
       db = null;
@@ -639,12 +699,21 @@ export class MemorySearchIndex {
         return 0;
       }
     });
+    db.function("mcp_semantic_fingerprint", { deterministic: true }, (...values: unknown[]) => {
+      const hash = createHash("sha256");
+      for (const value of values) hashValue(hash, value);
+      return hash.digest("base64url");
+    });
+    db.function("mcp_semantic_text_digest", { deterministic: true }, (text: string) => createHash("sha256").update(text).digest("base64url"));
+    db.function("mcp_normalize_handle", { deterministic: true }, (handle: unknown) =>
+      typeof handle === "string" ? normalizeHandle(handle) : null);
     return db;
   }
 
   private createIndex(): Database.Database {
     const db = this.openIndex();
     db.exec(CHANGE_LOG_SQL);
+    initializeSemanticChanges(db);
     db.exec(`
       CREATE TABLE signature_bucket (bucket INTEGER PRIMARY KEY, hash TEXT NOT NULL);
       CREATE TABLE signature_conversation (chat_ids TEXT PRIMARY KEY, hash TEXT NOT NULL);
@@ -1203,6 +1272,44 @@ export class MemorySearchIndex {
     return error;
   }
 
+  // Compare only the fields the semantic reader consumes. Hold hashes for
+  // changed ranges while the existing keyword refresh replaces their rows.
+  private captureSemanticChanges(index: Database.Database, ranges: Array<[number, number]>): () => void {
+    index.exec("CREATE TEMP TABLE semantic_previous (message_id INTEGER PRIMARY KEY, fingerprint TEXT NOT NULL)");
+    const before = index.prepare(
+      `INSERT INTO semantic_previous
+       SELECT rowid, ${SEMANTIC_FINGERPRINT_SQL} FROM message_text WHERE rowid BETWEEN ? AND ? AND text <> ''`,
+    );
+    for (const [first, last] of ranges) before.run(first, last);
+
+    return () => {
+      const changed = index.prepare(
+        `WITH current AS MATERIALIZED (
+           SELECT rowid AS message_id, ${SEMANTIC_FINGERPRINT_SQL} AS fingerprint
+           FROM message_text WHERE rowid BETWEEN @first AND @last AND text <> ''
+         )
+         INSERT INTO semantic_changes(message_id, token)
+         SELECT current.message_id, @token FROM current
+         LEFT JOIN semantic_previous previous USING(message_id)
+         WHERE previous.fingerprint IS NULL OR previous.fingerprint <> current.fingerprint
+         UNION ALL
+         SELECT previous.message_id, @token FROM semantic_previous previous
+         LEFT JOIN current USING(message_id)
+         WHERE previous.message_id BETWEEN @first AND @last AND current.message_id IS NULL
+         ORDER BY message_id`,
+      );
+      // A token survives checkpointing and proves that a saved sequence refers
+      // to this history, even when a restored checkpoint reuses sequence IDs.
+      const token = newLogId();
+      let inserted = 0;
+      for (const [first, last] of ranges) inserted += changed.run({ first, last, token }).changes;
+      if (inserted > 0) {
+        index.prepare("DELETE FROM semantic_changes WHERE seq <= (SELECT MAX(seq) FROM semantic_changes) - ?").run(MAX_RETAINED_CHANGES);
+      }
+      index.exec("DROP TABLE semantic_previous");
+    };
+  }
+
   private async build(allowPartial: boolean, existing?: DatabaseRequest): Promise<void> {
     this.onBuild?.();
     const request = existing ?? this.context.request({ connection: "index" });
@@ -1339,6 +1446,7 @@ export class MemorySearchIndex {
     const deleteMemberships = index.prepare("DELETE FROM message_conversation WHERE message_id BETWEEN ? AND ?");
     index.exec("BEGIN");
     try {
+      const finishSemanticChanges = this.captureSemanticChanges(index, ranges);
       for (const [first, last] of ranges) {
         deleteFts.run(first, last);
         deleteTrigram?.run(first, last);
@@ -1358,6 +1466,7 @@ export class MemorySearchIndex {
         deleteStates.run(first, last);
         writeRowStates(index, after);
       }
+      finishSemanticChanges();
       index.exec("COMMIT");
     } catch (error) {
       if (index.inTransaction) index.exec("ROLLBACK");
@@ -1392,6 +1501,188 @@ export class MemorySearchIndex {
       oldestSeq: Number(bounds.oldest) || latest + 1,
       read: (afterSeq, limit) => index.prepare("SELECT * FROM changes WHERE seq > ? ORDER BY seq LIMIT ?").all(afterSeq, limit) as Array<ChangeRow & { seq: number }>,
     };
+  }
+
+  // A refresh can yield while updating the keyword index in a transaction.
+  // Queue only this synchronous copy, so model inference never holds a source
+  // snapshot or delays the next keyword refresh.
+  private readSemanticIndex<T>(read: (index: Database.Database, watermark: Watermark) => T): Promise<T> {
+    const run = this.ensuring.then(() => {
+      if (!this.index || !this.indexedWatermark) {
+        throw new ImessageMcpError("INDEX_BUILDING", "the semantic source is not ready yet", { retry_after_seconds: 5 });
+      }
+      return read(this.index, this.indexedWatermark);
+    });
+    this.ensuring = run.then(() => undefined, () => undefined);
+    return run;
+  }
+
+  private semanticGenerationFor(index: Database.Database, watermark: Watermark): SemanticSourceGeneration {
+    const logId = metaValue(index, "semantic_log_id") ?? "";
+    const latest = index.prepare("SELECT seq, token FROM semantic_changes ORDER BY seq DESC LIMIT 1").get() as Pick<SemanticSourceCursor, "seq" | "token"> | undefined;
+    const oldest = index.prepare("SELECT MIN(seq) FROM semantic_changes").pluck().get() as number | null;
+    return {
+      databaseId: metaValue(index, "db_id") ?? "",
+      logId,
+      latestSeq: latest?.seq ?? 0,
+      latestToken: latest?.token ?? logId,
+      oldestSeq: oldest ?? 1,
+      maxMessageId: watermark.max_message_id,
+      partial: !this.complete,
+    };
+  }
+
+  async semanticGeneration(): Promise<SemanticSourceGeneration> {
+    await this.ensure(true);
+    return this.readSemanticIndex((index, watermark) => this.semanticGenerationFor(index, watermark));
+  }
+
+  private readSemanticRows(index: Database.Database, input: {
+    where: string;
+    bindings: Record<string, unknown>;
+    limit: number;
+    dateIndex?: boolean;
+  }): SemanticSourcePage {
+    const limit = Math.max(1, Math.min(SOURCE_BATCH_SIZE, input.limit));
+    const indexHint = input.dateIndex ? "INDEXED BY message_text_newest" : "";
+    const rows = index.prepare(
+      `WITH page AS MATERIALIZED (
+         SELECT rowid AS message_id FROM message_text ${indexHint}
+         WHERE text <> '' AND ${input.where} ORDER BY rowid LIMIT @limit
+       )
+       SELECT rowid AS messageId, guid, conversation_ids AS chatIds, ${SEMANTIC_TEXT_SQL} AS text,
+        mcp_semantic_text_digest(text) AS textDigest,
+        ${SEMANTIC_DATE_SQL} AS date, handle, is_from_me AS isFromMe
+       FROM page JOIN message_text ON message_text.rowid = page.message_id ORDER BY rowid`,
+    ).all({ ...input.bindings, limit: limit + 1 }) as Array<Omit<SemanticSourceRow, "chatIds" | "timestamp" | "isFromMe"> & {
+      chatIds: string;
+      isFromMe: number;
+    }>;
+    const page = rows.slice(0, limit);
+    return {
+      rows: page.map((row) => ({
+        ...row,
+        chatIds: chatIdArray(row.chatIds),
+        timestamp: appleTimestampToIso(row.date),
+        isFromMe: row.isFromMe === 1,
+      })),
+      nextMessageId: rows.length > limit ? (page.at(-1)?.messageId ?? null) : null,
+    };
+  }
+
+  semanticRows(afterMessageId: number, throughMessageId: number, limit: number): Promise<SemanticSourcePage & {
+    generation: SemanticSourceGeneration;
+  }> {
+    return this.readSemanticIndex((index, watermark) => ({
+      generation: this.semanticGenerationFor(index, watermark),
+      ...this.readSemanticRows(index, {
+        where: "rowid > @afterMessageId AND rowid <= @throughMessageId",
+        bindings: { afterMessageId, throughMessageId },
+        limit,
+      }),
+    }));
+  }
+
+  async semanticRowsForIds(ids: number[]): Promise<SemanticSourceRow[]> {
+    if (ids.length === 0) return [];
+    if (ids.length > SOURCE_BATCH_SIZE) {
+      throw new ImessageMcpError("QUERY_BUDGET_EXCEEDED", "semantic source lookup exceeds its message batch limit");
+    }
+    return this.readSemanticIndex((index) => this.readSemanticRows(index, {
+      where: "rowid IN (SELECT value FROM json_each(@ids))",
+      bindings: { ids: JSON.stringify(ids) },
+      limit: ids.length,
+    }).rows);
+  }
+
+  async semanticKeywordRows(phrases: string[], scope: SemanticSearchScope, limit: number): Promise<SemanticSourceRow[]> {
+    if (!this.index || !phrases.length || scope.handles?.length === 0 || scope.chatIds?.length === 0) return [];
+    await this.ensure(true);
+    const candidateLimit = Math.min(limit, SOURCE_BATCH_SIZE);
+    return this.readSemanticIndex((index) => {
+      const rankedIds = new Set<number>();
+      for (const query of phrases) {
+        if (!normalizedTokens(query).length) continue;
+        const { sql, bindings, rank } = this.whereFor({ query, mode: "phrase", scopes: ["text"],
+          bounds: scope.bounds, fromMe: scope.handles ? false : scope.fromMe });
+        const membership = ["message_id = message_text.rowid"];
+        if (scope.chatId !== undefined) {
+          membership.push("conversation_id = @chatId");
+          bindings.chatId = scope.chatId;
+        }
+        if (scope.chatIds) {
+          membership.push("conversation_id IN (SELECT value FROM json_each(@chatIds))");
+          bindings.chatIds = JSON.stringify(scope.chatIds);
+        }
+        const conditions = [sql, `EXISTS (SELECT 1 FROM message_conversation WHERE ${membership.join(" AND ")})`];
+        if (scope.handles) {
+          conditions.push("mcp_normalize_handle(handle) IN (SELECT value FROM json_each(@handles))");
+          bindings.handles = JSON.stringify(scope.handles.map(normalizeHandle));
+        }
+        const rows = index.prepare(`SELECT rowid FROM message_text WHERE ${conditions.join(" AND ")}
+          ORDER BY ${rank} DESC, rowid DESC LIMIT @limit`).pluck().all({ ...bindings, limit: candidateLimit }) as number[];
+        for (const row of rows) {
+          rankedIds.add(row);
+          if (rankedIds.size === candidateLimit) break;
+        }
+        if (rankedIds.size === candidateLimit) break;
+      }
+      if (!rankedIds.size) return [];
+      const ids = [...rankedIds];
+      const { rows } = this.readSemanticRows(index, {
+        where: "rowid IN (SELECT value FROM json_each(@ids))",
+        bindings: { ids: JSON.stringify(ids) },
+        limit: ids.length,
+      });
+      const byId = new Map(rows.map((row) => [row.messageId, row]));
+      return ids.flatMap((id) => byId.get(id) ?? []);
+    });
+  }
+
+  semanticBucketRows(chatId: number, bounds: DateBounds, afterMessageId: number, limit: number): Promise<SemanticSourcePage> {
+    const bindings: Record<string, unknown> = { chatId, afterMessageId };
+    const conditions = ["message_text.rowid > @afterMessageId", `EXISTS (SELECT 1 FROM message_conversation
+      WHERE message_id = message_text.rowid AND conversation_id = @chatId)`];
+    if (bounds.from_unix_seconds !== undefined) {
+      conditions.push("date >= @dateFrom");
+      bindings.dateFrom = appleTimestampBoundary(bounds.from_unix_seconds).nanoseconds;
+    }
+    if (bounds.to_unix_seconds !== undefined) {
+      conditions.push("date < @dateTo");
+      bindings.dateTo = appleTimestampBoundary(bounds.to_unix_seconds).nanoseconds;
+    }
+    return this.readSemanticIndex((index) => this.readSemanticRows(index, {
+      where: conditions.join(" AND "),
+      bindings,
+      limit,
+      dateIndex: bounds.from_unix_seconds !== undefined && bounds.to_unix_seconds !== undefined,
+    }));
+  }
+
+  async semanticChanges(cursor: SemanticSourceCursor, limit: number): Promise<{
+    generation: SemanticSourceGeneration;
+    seq: number;
+    token: string;
+    changedMessageIds: number[];
+  } | null> {
+    await this.ensure(true);
+    return this.readSemanticIndex((index, watermark) => {
+      const generation = this.semanticGenerationFor(index, watermark);
+      if (!Number.isSafeInteger(cursor.seq) || cursor.seq < 0 || cursor.seq > generation.latestSeq ||
+          cursor.databaseId !== generation.databaseId || cursor.logId !== generation.logId) return null;
+      const token = cursor.seq === 0 && generation.oldestSeq === 1
+        ? generation.logId
+        : index.prepare("SELECT token FROM semantic_changes WHERE seq = ?").pluck().get(cursor.seq);
+      if (typeof token !== "string" || token !== cursor.token) return null;
+      const rows = index.prepare("SELECT seq, message_id, token FROM semantic_changes WHERE seq > ? ORDER BY seq LIMIT ?")
+        .all(cursor.seq, Math.max(1, Math.min(SOURCE_BATCH_SIZE, limit))) as Array<{
+          seq: number;
+          message_id: number;
+          token: string;
+        }>;
+      const last = rows.at(-1);
+      return { generation, seq: last?.seq ?? cursor.seq, token: last?.token ?? token, changedMessageIds: [...new Set(rows.map((row) => row.message_id))] };
+    });
   }
 
   // Calls are serialized: the background build, a search, and a refresh each

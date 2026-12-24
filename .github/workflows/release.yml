@@ -221,9 +221,8 @@ jobs:
           SCRATCH=$(mktemp -d)
           npm install --prefix "$SCRATCH" --omit=dev --no-audit --no-fund "imessage-mcp@${VERSION}"
           "$SCRATCH/node_modules/.bin/imessage-mcp" --version
-          # 3.x ships no native code: the installed graph must hold no .node
-          # binaries, and its runtime dependencies must match the lockfile.
-          test -z "$(find "$SCRATCH/node_modules" -name '*.node' -print -quit)"
+          # Permit only the pinned semantic dependencies' reviewed binaries.
+          node scripts/check-native-dependencies.mjs "$SCRATCH/node_modules"
           npm ls --prefix "$SCRATCH" --omit=dev --all --json > public-runtime-graph.json
           node -e '
             const fs = require("fs");

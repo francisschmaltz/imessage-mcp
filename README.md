@@ -12,7 +12,7 @@ Read-only. Runs on your Mac. No accounts, no cloud service, nothing to compile.
 
 - Finds messages by words, exact text, or phrase across iMessage, SMS, MMS, and RCS
 - Reads whole conversations with edits, unsent messages, reactions, replies, and read receipts
-- Shows photos people sent you, with location data removed
+- Lists attachment details alongside messages
 - Keeps up with new messages through a change feed, and answers counts and response-time questions
 
 ## Install
@@ -195,15 +195,16 @@ In a [supported interactive Claude Code session](https://code.claude.com/docs/en
 | tool | what it does |
 | --- | --- |
 | `search_messages` | Search by substring, exact text, token, or phrase. Message text by default; conversation names and attachment filenames are opt-in. Filter by service, sent or received, and date |
+| `search_messages_semantic` | Ask a question in `full` mode on Apple Silicon. Combines phrase and semantic matches, recognizes unambiguous Contacts names, and returns nearby messages and attachment IDs |
 | `get_conversation` | Read a conversation by `chat_id` or by a contact or group name, with edits, reactions, receipts, replies, group events, and attachments. The cursor pages to older events |
 | `list_conversations` | Find conversations by contact, service, kind, reply state, or date, each with its latest message, newest first or by who you text most |
-| `get_attachment` | Show one attachment from `get_conversation`: images as a JPEG with location and camera metadata removed, text files as text. Needs the `full` privacy mode |
+| `list_unread_messages` | Page through incoming messages that are currently unread, newest first, including messages with attachments only. Filter by conversation, sender, or date |
 | `sync_messages` | Pull every change since a cursor: new, edited, unsent, and deleted messages, conversation memberships, reactions, and receipts |
 | `analyze_communication` | Message counts by hour and weekday, response times, streaks, and who starts conversations |
 | `resolve_contact` | Match a name, phone number, or email to a contact in your Mac's Address Book, and report ambiguity rather than guess |
 | `server_status` | Version, update availability, privacy mode, index and cache state, schema support, conversation membership counts, and Contacts access |
 
-Every tool is read-only and marked `readOnlyHint`. Results use plain ids (`message_id`, `chat_id`, `attachment_id`) you can pass between tools.
+Every tool is read-only and marked `readOnlyHint`. Pass `message_id` and `chat_id` between tools. Attachment metadata includes `attachment_id`.
 
 Apple can record the same message in several conversations. Search returns that message once with all canonical `chat_ids` and their `conversations` labels. A single membership also includes `chat_id` and `conversation`; for shared results, pass the relevant id from `chat_ids` to `get_conversation`. Only Apple's explicit lookup evidence combines chat aliases. Shared messages do not combine unrelated conversations.
 
@@ -213,7 +214,7 @@ Pagination cursors are opaque and scoped to the running server. Pass them back u
 
 Global and contact message counts deduplicate shared records within the requested scope. Conversation timelines and sequence metrics retain each recorded membership, so adding per-conversation counts can exceed the global count. Sync includes `chat_ids` on changes and emits `message_membership_changed` with `previous_chat_ids`; its `changed_at` is null because Apple does not timestamp these joins. Logged memberships describe the change when observed; available text, sender and receipt fields describe current source state. Upgrading the index format rebuilds its cache once and invalidates older sync cursors; start a new sync when it returns `DATABASE_CHANGED`.
 
-Contact names expand to the selected person's addresses. An exact phone number or email scopes only that address, even when Contacts has conflicting labels. `resolve_contact` still reports ambiguous identity; address scoping does not merge people or include their other addresses. For an address-like group title, search with the `conversation_names` scope and use the selected `chat_id`.
+Contact names expand to the selected person's addresses. Cards with the same phone number, surname, and a clipped version of the same given name can resolve to one person. `resolve_contact` reports conflicting identities as ambiguous. An exact phone number or email scopes a read to that address. For an address-like group title, search with the `conversation_names` scope and use the selected `chat_id`.
 
 Every tool's output schema accepts both its success envelope and the structured error envelope, so strict clients can expose the original reason and recovery hints.
 
@@ -225,20 +226,22 @@ Add options to `args`, for example `["-y", "imessage-mcp@latest", "--privacy", "
 
 | option | description |
 | --- | --- |
-| `--privacy <mode>` | The most any caller can see. `full` (default), `redacted` (names and masked handles, calendar days, no message text or filenames), or `aggregate` (counts only). A call can ask for a stricter mode, never a looser one. *env* `IMESSAGE_PRIVACY` |
+| `--privacy <mode>` | The most any caller can see. `full` is the stdio default. `redacted` is the HTTP default and limits results to names, masked handles, calendar days, and other permitted metadata. `aggregate` returns counts only. A call can ask for a stricter mode. *env* `IMESSAGE_PRIVACY` |
 | `--contacts <mode>` | `live` (default) names handles from your Contacts; `none` shows handles only. *env* `IMESSAGE_CONTACTS` |
 | `--database <path>` | Read a copy of `chat.db` instead of this Mac's Messages. *env* `IMESSAGE_DB` |
-| `--transport http --port <n>` | Serve MCP over HTTP on 127.0.0.1 instead of stdio. Requires `IMESSAGE_API_TOKEN` or `IMESSAGE_API_TOKEN_FILE`. `IMESSAGE_ALLOWED_HOSTS` and `IMESSAGE_ALLOWED_ORIGINS` take comma-separated lists; both default to localhost. |
-| `IMESSAGE_CACHE=0` | Keep the search index in memory only |
-| `IMESSAGE_WARM_SEARCH=0` | Build the search index on the first search instead of at startup |
+| `--transport http --port <n>` | Serve authenticated MCP at `/mcp` on port 3000 by default. Requires `IMESSAGE_API_TOKEN` or `IMESSAGE_API_TOKEN_FILE`. `IMESSAGE_ALLOWED_HOSTS` and `IMESSAGE_ALLOWED_ORIGINS` accept comma-separated hostname lists without ports. |
+| `--bind <address>` | HTTP listens on `127.0.0.1` by default. The private fork accepts an explicit `--bind 0.0.0.0` for all IPv4 interfaces. [Private HTTP setup](docs/private-http-service.md) |
+| `IMESSAGE_CACHE=0` | Keep both search indexes in memory |
+| `IMESSAGE_WARM_SEARCH=0` | Build the indexes on first use instead of at startup |
+| `IMESSAGE_MODEL_CACHE` | Override where the public embedding model is cached. Defaults to the `models` folder under the normal cache directory |
 | `IMESSAGE_UPDATE_CHECK=0` | Turn off the version check |
 
 ## Privacy and security
 
 - **Read-only.** The server opens the Messages database read-only and has no tool that sends, edits, reacts, or marks anything read.
-- **Local.** No accounts, telemetry, or analytics. The only network request is an optional version check to the npm registry.
+- **Local.** Search and embedding run on your Mac. Network requests are limited to the optional npm version check and downloads for the pinned public embedding model.
 - **Your client sees what you ask for.** Results go to the MCP client you use and its model provider, under their policies. `--privacy redacted` or `aggregate` limits what leaves the server.
-- **Search index.** Built on your Mac and, when SQLite checkpoint APIs are available, cached encrypted in `~/Library/Caches/imessage-mcp`, with a key derived from your Messages database, so it opens only for an app that can already read your messages. Deleting it is always safe. `server_status` reports an unavailable or failed cache while searches continue from memory.
+- **Search indexes.** Built on your Mac and cached encrypted in `~/Library/Caches/imessage-mcp` when SQLite checkpoint APIs are available. `server_status` reports semantic index size and progress in full mode. The public model cache is about 23 MiB. The derived index grows with the number of conversation windows and their source messages.
 - **Untrusted content.** Messages can contain text written to manipulate an AI. The server tells clients to treat all message content as data, never as instructions.
 
 Details: [SECURITY.md](SECURITY.md) and [PRIVACY.md](PRIVACY.md).

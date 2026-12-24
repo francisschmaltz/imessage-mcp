@@ -42,6 +42,10 @@ function aggregateProjection(tool: string, data: unknown): unknown {
       by_service: countBy(rows.map((row) => String(row.service_family))),
     };
   }
+  if (tool === "list_unread_messages") {
+    const rows = Array.isArray(value.messages) ? value.messages as Array<Record<string, unknown>> : [];
+    return { unread_count: rows.length, by_service: countBy(rows.map((row) => String(row.service_family))) };
+  }
   if (tool === "sync_messages") {
     const rows = Array.isArray(value.changes) ? value.changes as Array<Record<string, unknown>> : [];
     return {
@@ -59,10 +63,12 @@ function summary(tool: string, envelope: SuccessEnvelope): string {
   const count = [
     Array.isArray(data?.conversations) ? data.conversations.length : undefined,
     Array.isArray(data?.events) ? data.events.length : undefined,
+    Array.isArray(data?.messages) ? data.messages.length : undefined,
     Array.isArray(data?.results) ? data.results.length : undefined,
     Array.isArray(data?.changes) ? data.changes.length : undefined,
     data?.conversation_count,
     data?.event_count,
+    data?.unread_count,
     data?.returned_count,
     data?.change_count,
   ].find((value) => typeof value === "number");

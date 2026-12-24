@@ -71,6 +71,7 @@ async function exerciseTools(
     contacts_mode: sourceMode === "live" ? "live" : "none",
     privacy_ceiling: "full",
     transport: "stdio",
+    bind_address: "127.0.0.1",
     port: 3000,
   };
   // The parity run measures a cold build, so it never touches the real cache.

@@ -94,6 +94,27 @@ describe.skipIf(!sqliteCheckpointAvailable())("encrypted index checkpoint", () =
     ]);
   });
 
+  it("rejects a semantic cursor when catch-up after restore reuses its sequence", async () => {
+    const first = start();
+    await first.index.semanticGeneration();
+    write("UPDATE message SET text = 'edit from the first process' WHERE ROWID = 2");
+    const beforeRestart = await first.index.semanticGeneration();
+    expect(beforeRestart.latestSeq).toBe(1);
+    stop();
+
+    // The first edit was newer than the keyword checkpoint. Catch-up will
+    // assign sequence 1 to the edit now visible at that same row.
+    write("UPDATE message SET text = 'replacement while offline' WHERE ROWID = 2");
+    const second = start();
+    const restored = await second.index.semanticGeneration();
+    expect(restored).toMatchObject({ logId: beforeRestart.logId, latestSeq: beforeRestart.latestSeq });
+    expect(restored.latestToken).not.toBe(beforeRestart.latestToken);
+    expect(await second.index.semanticChanges({
+      databaseId: beforeRestart.databaseId, logId: beforeRestart.logId,
+      seq: beforeRestart.latestSeq, token: beforeRestart.latestToken,
+    }, 10)).toBeNull();
+  });
+
   it("rebuilds when the checkpoint no longer opens for this archive", async () => {
     const first = start();
     await first.index.ensure(true);

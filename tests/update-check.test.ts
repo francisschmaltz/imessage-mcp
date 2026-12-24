@@ -101,6 +101,7 @@ describe("update check", () => {
       contacts_mode: "none",
       privacy_ceiling: "full",
       transport: "stdio",
+      bind_address: "127.0.0.1",
       port: 3000,
     });
     let release!: (response: Response) => void;
