@@ -20,6 +20,7 @@ this file follows [keep a changelog](https://keepachangelog.com/en/1.1.0/), and 
 
 ### fixed
 
+- Recover automatically when Messages makes a compatible database schema change. Restart any pagination started before the change.
 - Keep exact keyword evidence when overlapping semantic search windows reach the match limit.
 - Retry once if a concurrent Messages write interrupts opening a read snapshot.
 - Resolve duplicate Contacts cards that share a phone number and a clipped given name with the same surname.

@@ -314,8 +314,19 @@ function watermark(db: Database.Database, capabilities: SchemaCapabilities): Wat
   };
 }
 
+interface SnapshotMetadata {
+  schemaVersion: number;
+  capabilities: SchemaCapabilities;
+  asOf: Watermark;
+}
+
+function cacheSnapshot({ schemaVersion, capabilities, asOf }: SnapshotMetadata): SnapshotMetadata {
+  return { schemaVersion, capabilities, asOf: { ...asOf } };
+}
+
 export class DatabaseRequest {
   readonly db: Database.Database;
+  readonly schemaVersion: number;
   readonly capabilities: SchemaCapabilities;
   readonly asOf: Watermark;
   private readonly ownsDatabase: boolean;
@@ -323,9 +334,8 @@ export class DatabaseRequest {
 
   constructor(
     source: string | Database.Database,
-    knownCapabilities?: SchemaCapabilities,
     observedDataVersion?: number,
-    knownWatermark?: Watermark,
+    cached?: SnapshotMetadata,
   ) {
     this.ownsDatabase = typeof source === "string";
     this.db = this.ownsDatabase ? openReadonlyDatabase(source as string) : source as Database.Database;
@@ -334,21 +344,21 @@ export class DatabaseRequest {
         throw new ImessageMcpError("DATABASE_CHANGED", "database request connection retained an unexpected transaction");
       }
       this.db.exec("BEGIN DEFERRED TRANSACTION");
-      this.capabilities = knownCapabilities ?? inspectSchema(this.db);
+      // Reading the schema version pins the SQLite snapshot before checking
+      // the observer. Capabilities and rows must come from that same snapshot.
+      this.schemaVersion = Number(this.db.pragma("schema_version", { simple: true }));
+      if (!Number.isSafeInteger(this.schemaVersion) || this.schemaVersion < 0) {
+        throw new ImessageMcpError("UNSUPPORTED_SCHEMA", "Messages schema version is invalid");
+      }
+      const known = cached?.schemaVersion === this.schemaVersion ? cached : undefined;
+      this.capabilities = known?.capabilities ?? inspectSchema(this.db);
       if (this.capabilities.required_core !== "available") {
         throw new ImessageMcpError("UNSUPPORTED_SCHEMA", "Messages database is missing required Mac chat.db tables or columns");
       }
-      // BEGIN DEFERRED does not establish SQLite's read snapshot. The cached
-      // capabilities/watermark path otherwise performs no read before the
-      // observer data_version check in DatabaseContext.request(), leaving a
-      // commit window in which newer rows could be labeled with an older
-      // watermark. This bounded read pins the query connection's snapshot
-      // before that observer comparison.
-      this.db.prepare("SELECT ROWID FROM message ORDER BY ROWID LIMIT 1").get();
-      this.asOf = knownWatermark
-        ? { ...knownWatermark, data_version: observedDataVersion ?? knownWatermark.data_version }
+      this.asOf = known && known.asOf.data_version === observedDataVersion
+        ? { ...known.asOf }
         : watermark(this.db, this.capabilities);
-      if (!knownWatermark && observedDataVersion !== undefined) this.asOf.data_version = observedDataVersion;
+      if (observedDataVersion !== undefined) this.asOf.data_version = observedDataVersion;
     } catch (error) {
       this.close();
       throw error;
@@ -375,17 +385,15 @@ export class DatabaseRequest {
 
 export class DatabaseContext {
   readonly canonicalPath: string;
-  readonly capabilities: SchemaCapabilities;
   readonly sourceMode: "live" | "copy";
   private readonly fileIdentity: { device: bigint; inode: bigint };
-  private readonly schemaVersion: number;
   private readonly observer: Database.Database;
   private readonly queryConnection: Database.Database;
   // The search index builds on its own connection so its long read snapshot
   // never blocks the requests tool calls open on the query connection.
   private indexConnection: Database.Database | null = null;
   private semanticConnection: Database.Database | null = null;
-  private cachedWatermark: Watermark;
+  private cachedSnapshot: SnapshotMetadata;
   private closed = false;
 
   constructor(
@@ -407,27 +415,22 @@ export class DatabaseContext {
     }
     this.observer = observer;
     this.queryConnection = queryConnection;
-    this.schemaVersion = this.observedSchemaVersion();
-    let request: DatabaseRequest;
     try {
-      const dataVersion = this.observedDataVersion();
-      request = new DatabaseRequest(this.queryConnection, undefined, dataVersion);
-      this.assertFileIdentity();
-      this.assertSchemaVersion();
-      if (this.observedDataVersion() !== dataVersion) {
-        throw new ImessageMcpError("DATABASE_CHANGED", "database changed while the server was establishing its read snapshot");
+      const request = this.openSnapshot(queryConnection);
+      try {
+        this.cachedSnapshot = cacheSnapshot(request);
+      } finally {
+        request.close();
       }
     } catch (error) {
       this.queryConnection.close();
       this.observer.close();
       throw error;
     }
-    try {
-      this.capabilities = request.capabilities;
-      this.cachedWatermark = { ...request.asOf };
-    } finally {
-      request.close();
-    }
+  }
+
+  get capabilities(): SchemaCapabilities {
+    return this.cachedSnapshot.capabilities;
   }
 
   request(options: { connection?: "query" | "index" | "semantic" } = {}): DatabaseRequest {
@@ -437,27 +440,28 @@ export class DatabaseContext {
       : options.connection === "semantic"
         ? (this.semanticConnection ??= openReadonlyDatabase(this.canonicalPath))
         : this.queryConnection;
+    const request = this.openSnapshot(connection, this.cachedSnapshot);
+    if (request.schemaVersion !== this.cachedSnapshot.schemaVersion ||
+      request.asOf.data_version !== this.cachedSnapshot.asOf.data_version) {
+      this.cachedSnapshot = cacheSnapshot(request);
+    }
+    return request;
+  }
+
+  private openSnapshot(connection: Database.Database, cached?: SnapshotMetadata): DatabaseRequest {
     // Retry once if Messages commits before we can verify the snapshot.
     for (let attempt = 0; attempt < 2; attempt += 1) {
       this.assertFileIdentity();
-      this.assertSchemaVersion();
       const dataVersion = this.observedDataVersion();
-      const knownWatermark = dataVersion === this.cachedWatermark.data_version
-        ? this.cachedWatermark
-        : undefined;
-      const request = new DatabaseRequest(connection, this.capabilities, dataVersion, knownWatermark);
+      const request = new DatabaseRequest(connection, dataVersion, cached);
       let verified = false;
       try {
         this.assertFileIdentity();
-        this.assertSchemaVersion();
         verified = this.observedDataVersion() === dataVersion;
       } finally {
         if (!verified) request.close();
       }
-      if (verified) {
-        if (!knownWatermark) this.cachedWatermark = { ...request.asOf };
-        return request;
-      }
+      if (verified) return request;
     }
     throw new ImessageMcpError("DATABASE_CHANGED", "database changed while the server was establishing its read snapshot");
   }
@@ -489,20 +493,6 @@ export class DatabaseContext {
 
   private observedDataVersion(): number {
     return Number(this.observer.pragma("data_version", { simple: true })) || 0;
-  }
-
-  private observedSchemaVersion(): number {
-    const value = Number(this.observer.pragma("schema_version", { simple: true }));
-    if (!Number.isSafeInteger(value) || value < 0) {
-      throw new ImessageMcpError("UNSUPPORTED_SCHEMA", "Messages schema version is invalid");
-    }
-    return value;
-  }
-
-  private assertSchemaVersion(): void {
-    if (this.observedSchemaVersion() !== this.schemaVersion) {
-      throw new ImessageMcpError("DATABASE_CHANGED", "database schema changed while the server was running");
-    }
   }
 
   private readFileIdentity(reason: "DATABASE_UNAVAILABLE" | "DATABASE_CHANGED"): { device: bigint; inode: bigint } {

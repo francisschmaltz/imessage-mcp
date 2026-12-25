@@ -436,6 +436,33 @@ describe("2.0 data and query core", () => {
     }
   });
 
+  it("recovers from a temporarily unsupported schema while preserving a pinned index snapshot", () => {
+    const isolated = createFixture();
+    const writer = new Database(isolated.databasePath);
+    writer.pragma("journal_mode = WAL");
+    const isolatedContext = new DatabaseContext(isolated.databasePath, "live");
+    const pinned = isolatedContext.request({ connection: "index" });
+    try {
+      writer.exec("ALTER TABLE handle RENAME COLUMN id TO fixture_id");
+      expect(() => isolatedContext.request()).toThrowError(expect.objectContaining({ reason: "UNSUPPORTED_SCHEMA" }));
+      expect(pinned.db.prepare("SELECT id FROM handle WHERE ROWID = 1").pluck().get()).toBe("+15550000001");
+
+      writer.exec("ALTER TABLE handle RENAME COLUMN fixture_id TO id");
+      const recovered = isolatedContext.request();
+      try {
+        expect(recovered.capabilities.required_core).toBe("available");
+        expect(recovered.asOf.data_version).not.toBe(pinned.asOf.data_version);
+      } finally {
+        recovered.close();
+      }
+    } finally {
+      pinned.close();
+      isolatedContext.close();
+      writer.close();
+      isolated.cleanup();
+    }
+  });
+
   it("binds request snapshots to one canonical regular-file identity", () => {
     const isolated = createFixture();
     const link = path.join(isolated.directory, "selected.db");
@@ -2276,6 +2303,44 @@ describe("2.0 data and query core", () => {
     } finally {
       index.close();
       isolatedContext.close();
+      isolated.cleanup();
+    }
+  });
+
+  it("recovers fresh lookups after a schema change in the same runtime", async () => {
+    const isolated = createFixture();
+    const writer = new Database(isolated.databasePath);
+    writer.pragma("journal_mode = WAL");
+    const runtime = new LocalToolRuntime(runtimeConfig({
+      transport: "stdio", databasePath: isolated.databasePath, contacts: "none",
+    }));
+    const search = { query: "reply", mode: "substring", scopes: ["text"], order: "newest", limit: 1 };
+    try {
+      const first = await runtime.call("search_messages", search);
+      expect(first.structuredContent).toMatchObject({
+        data: { total_matches: 3 }, page: { has_more: true, next_cursor: expect.any(String) },
+      });
+      const { page: { next_cursor: cursor } } = first.structuredContent as { page: { next_cursor: string } };
+
+      const date = appleNanoseconds("2026-08-10T12:00:00Z");
+      writer.transaction(() => {
+        writer.exec("CREATE INDEX fixture_message_date ON message(date)");
+        writer.prepare(`INSERT INTO message(ROWID,guid,text,handle_id,date,is_from_me,service)
+                        VALUES (21,'schema-new','reply after migration',1,?,0,'iMessage')`).run(date);
+        writer.prepare("INSERT INTO chat_message_join(chat_id,message_id,message_date) VALUES (1,21,?)").run(date);
+      })();
+
+      const fresh = await runtime.call("search_messages", search);
+      expect(fresh.structuredContent).toMatchObject({
+        data: { total_matches: 4, results: [{ message_id: 21, snippet: "reply after migration" }] },
+      });
+      const stale = await runtime.call("search_messages", { ...search, cursor });
+      expect(stale.structuredContent).toMatchObject({ error: { reason: "DATABASE_CHANGED" } });
+      const conversations = await runtime.call("list_conversations", { limit: 1 });
+      expect(conversations.structuredContent).toMatchObject({ data: { conversations: [{ chat_id: 1 }] } });
+    } finally {
+      runtime.close();
+      writer.close();
       isolated.cleanup();
     }
   });

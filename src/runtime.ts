@@ -438,7 +438,7 @@ export class LocalToolRuntime {
           privacy_ceiling: this.config.privacy_ceiling,
           source_mode: this.config.source_mode,
           detected_services: detectedServices,
-          schema_capabilities: this.database.capabilities,
+          schema_capabilities: request.capabilities,
           conversation_membership: this.membershipStatus(request),
           contacts: this.contacts.status(),
           index_state: this.search.state(),
