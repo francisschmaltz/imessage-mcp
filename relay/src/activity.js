@@ -1,0 +1,61 @@
+export const ACTIVITY_LIMIT = 100;
+
+const results = new Map([
+  ["mcp_request", new Set([
+    "ok", "origin_denied", "unauthorized", "backend_unassigned", "backend_url_denied",
+    "internal_error", "client_disconnected", "method_not_allowed", "unsupported_media_type",
+    "request_too_large", "request_timeout", "upstream_auth_failed", "upstream_error",
+    "upstream_invalid_response", "upstream_response_too_large", "upstream_unavailable", "upstream_timeout",
+  ])],
+  ["mcp_sign_in", new Set(["ok", "denied"])],
+  ["admin_sign_in", new Set(["ok", "denied"])],
+  ["duo_sign_in", new Set(["failed"])],
+  ["relay_request", new Set(["internal_error"])],
+  ["oauth", new Set(["request_error", "server_error"])],
+]);
+const warnings = new Set(["backend_http", "backend_untrusted_certificate"]);
+const accountIdPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
+
+function activityEntry({ event, result, warning, status, durationMs, accountId }) {
+  if (!results.get(event)?.has(result)) return undefined;
+  const request = event === "mcp_request";
+  const hasAccountId = typeof accountId === "string" && accountId.length === 36 && accountIdPattern.test(accountId);
+  return {
+    time: new Date(),
+    event,
+    result,
+    accountId: hasAccountId ? accountId : null,
+    warning: request && warnings.has(warning) ? warning : null,
+    status: request && result !== "client_disconnected" && Number.isInteger(status) && status >= 100 && status <= 599 ? status : null,
+    durationMs: request && Number.isInteger(durationMs) && durationMs >= 0 && durationMs <= 2_147_483_647 ? durationMs : null,
+  };
+}
+
+export function createActivityLogger({ store, log }) {
+  const pending = [];
+  let writer;
+
+  async function writePending() {
+    try {
+      while (pending.length) await store.appendActivity(pending.shift());
+    } catch {
+      pending.length = 0;
+      log({ event: "storage", result: "activity_write_failed" });
+    } finally {
+      writer = undefined;
+    }
+  }
+
+  return {
+    log(entry) {
+      log(entry);
+      const activity = activityEntry(entry);
+      if (!activity) return;
+      // At most one write uses the shared pool. Keep the newest events during a burst.
+      if (pending.length === ACTIVITY_LIMIT) pending.shift();
+      pending.push(activity);
+      writer ??= Promise.resolve().then(writePending);
+    },
+    async drain() { await writer; },
+  };
+}

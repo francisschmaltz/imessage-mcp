@@ -2,32 +2,178 @@ import { createHash, timingSafeEqual } from 'node:crypto';
 import { normalizeEmail } from './config.js';
 
 const MAX_FORM_BYTES = 24 * 1024;
+const LOGS_PATH = '/admin?tab=logs';
+const eventLabels = {
+  mcp_request: 'MCP request',
+  mcp_sign_in: 'MCP sign-in',
+  duo_sign_in: 'Duo sign-in',
+  admin_sign_in: 'Admin sign-in',
+  oauth: 'OAuth',
+  relay_request: 'Relay request',
+};
+const resultLabels = {
+  ok: 'OK',
+  backend_unassigned: 'No backend assigned',
+  upstream_auth_failed: 'Backend rejected authentication',
+  upstream_unavailable: 'Backend unavailable',
+  upstream_timeout: 'Backend timed out',
+};
+const warningLabels = {
+  backend_http: 'Plain HTTP',
+  backend_untrusted_certificate: 'Untrusted certificate',
+};
 const style = `
-  :root { font: 100%/1.5 system-ui, sans-serif; color-scheme: light dark; }
-  body { margin: 0; }
-  main { max-width: 42rem; margin: 2rem auto; padding: 0 1rem 2rem; }
-  header, summary { display: flex; align-items: baseline; justify-content: space-between; gap: 1rem; }
+  :root {
+    color-scheme: light dark;
+    font: 100%/1.45 system-ui, sans-serif;
+    --page: #fff;
+    --surface: #f6f6f7;
+    --text: #17181b;
+    --muted: #595b61;
+    --line: #dedee1;
+    --control-line: #909196;
+    --primary: #17181b;
+    --primary-hover: #33353b;
+    --on-primary: #fff;
+    --error: #a02524;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --page: #18191c;
+      --surface: #232428;
+      --text: #f1f1f2;
+      --muted: #b9babf;
+      --line: #3c3d43;
+      --control-line: #777981;
+      --primary: #f1f1f2;
+      --primary-hover: #d7d8db;
+      --on-primary: #18191c;
+      --error: #ffaaa6;
+    }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--page); color: var(--text); -webkit-font-smoothing: antialiased; }
+  header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 1rem;
+    min-height: 3.5rem;
+    padding: .375rem 1.5rem;
+    border-bottom: 1px solid var(--line);
+  }
   h1, h2, p { margin: 0; }
-  h1 { font-size: 1.625rem; }
-  h2 { font-size: 1.125rem; }
-  section { margin-top: 1.75rem; }
-  form, ul { margin: .75rem 0 0; }
-  ul { padding: 0; list-style: none; }
-  li { border-bottom: 1px solid GrayText; }
-  details { padding: .75rem 0; }
-  summary { cursor: pointer; overflow-wrap: anywhere; }
-  summary::before { content: '▸'; }
-  details[open] summary::before { content: '▾'; }
-  summary > :first-child { flex: 1; }
-  summary > :last-child { white-space: nowrap; color: GrayText; }
-  label { display: block; margin-top: .75rem; }
+  h1 { font-size: 1.0625rem; font-weight: 650; }
+  h2 { font-size: .9375rem; font-weight: 650; }
+  main { max-width: 74rem; margin: 0 auto; padding: 1.125rem 1.5rem 2rem; }
+  .tabs { display: flex; gap: 1.5rem; margin-bottom: 1rem; border-bottom: 1px solid var(--line); }
+  .tabs a {
+    display: flex;
+    align-items: center;
+    min-height: 2.75rem;
+    margin-bottom: -1px;
+    border-bottom: 2px solid transparent;
+    color: var(--muted);
+    font-size: .875rem;
+    font-weight: 600;
+    text-decoration: none;
+  }
+  .tabs a:hover, .tabs a[aria-current] { color: var(--text); }
+  .tabs a[aria-current] { border-color: var(--text); }
+  .layout { display: grid; grid-template-columns: minmax(0, 1fr) minmax(19rem, 22rem); gap: 1rem; align-items: start; }
+  .panel { min-width: 0; border: 1px solid var(--line); border-radius: .25rem; }
+  .panel h2 { padding: .875rem 1rem; }
+  .users { margin: 0; padding: 0; list-style: none; }
+  .users li, .empty, .add-form, .edit-form { border-top: 1px solid var(--line); }
+  .empty { padding: 1rem; color: var(--muted); font-size: .875rem; }
+  summary {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) .625rem;
+    gap: .75rem;
+    align-items: center;
+    min-height: 2.875rem;
+    padding: .625rem 1rem;
+    list-style: none;
+    cursor: pointer;
+    overflow-wrap: anywhere;
+    font-size: .875rem;
+  }
+  summary::-webkit-details-marker { display: none; }
+  summary:hover, details[open] summary { background: var(--surface); }
+  summary::after {
+    content: '';
+    width: .4375rem;
+    height: .4375rem;
+    border: solid var(--muted);
+    border-width: 0 1.5px 1.5px 0;
+    transform: rotate(-45deg);
+  }
+  details[open] summary::after { transform: rotate(45deg); }
+  summary > :first-child { font-weight: 550; }
+  summary > :nth-child(2), small { color: var(--muted); }
+  summary small { display: block; font-weight: 400; }
+  .add-form, .edit-form { padding: 1rem; }
+  .field + .field { margin-top: .875rem; }
+  .field label { display: block; margin-bottom: .25rem; font-size: .8125rem; font-weight: 600; }
+  .field small { display: block; margin-top: .25rem; font-size: .75rem; }
   input, button { font: inherit; }
-  input:not([type=checkbox]) { display: block; box-sizing: border-box; width: 100%; padding: .375rem .5rem; }
-  button { margin-top: .875rem; padding: .3rem .65rem; cursor: pointer; }
-  header form, header button { margin: 0; }
-  small { color: GrayText; }
-  [role=alert], [role=status] { border-inline-start: 3px solid; margin-top: 1rem; padding-inline-start: .75rem; }
-  @media (max-width: 26rem) { summary { gap: .4rem; } }
+  .field input {
+    display: block;
+    width: 100%;
+    min-height: 2.5rem;
+    padding: .4375rem .625rem;
+    border: 1px solid var(--control-line);
+    border-radius: .1875rem;
+    background: var(--page);
+    color: var(--text);
+  }
+  .access { display: flex; align-items: center; gap: .5rem; width: fit-content; min-height: 2.75rem; margin-top: .25rem; font-size: .875rem; cursor: pointer; }
+  .access input { width: 1rem; height: 1rem; margin: 0; accent-color: var(--primary); }
+  button {
+    min-height: 2.5rem;
+    padding: .4375rem .75rem;
+    border: 1px solid var(--line);
+    border-radius: .1875rem;
+    background: var(--page);
+    color: var(--text);
+    font-size: .8125rem;
+    font-weight: 600;
+    white-space: nowrap;
+    cursor: pointer;
+  }
+  button:hover { background: var(--surface); }
+  .primary { margin-top: .25rem; background: var(--primary); border-color: var(--primary); color: var(--on-primary); }
+  .primary:hover { background: var(--primary-hover); border-color: var(--primary-hover); }
+  :focus-visible { outline: 2px solid var(--text); outline-offset: 2px; }
+  summary:focus-visible { outline-offset: -2px; }
+  .activity { width: 100%; border-collapse: collapse; text-align: left; font-size: .875rem; }
+  .activity th, .activity td { border-top: 1px solid var(--line); padding: .5rem 1rem; vertical-align: top; }
+  .activity th { color: var(--muted); background: var(--surface); font-size: .8125rem; font-weight: 600; }
+  .activity th:first-child, .activity time { white-space: nowrap; }
+  .activity th:first-child { width: 9rem; }
+  .activity th:nth-child(2) { width: 20rem; }
+  .activity time, .activity small { font-variant-numeric: tabular-nums; }
+  .activity small { display: block; }
+  .activity-user { overflow-wrap: anywhere; }
+  .activity .error { color: var(--error); }
+  [role=alert], [role=status] { margin-bottom: 1rem; padding: .625rem .75rem; border-inline-start: 2px solid; background: var(--surface); font-size: .875rem; }
+  [role=alert] { color: var(--error); }
+  @media (max-width: 48rem) {
+    header, main { padding-inline: .875rem; }
+    .layout { grid-template-columns: minmax(0, 1fr); }
+    .activity th:first-child, .activity th:nth-child(2) { width: auto; }
+  }
+  @media (max-width: 30rem) {
+    summary { grid-template-columns: minmax(0, 1fr) .625rem; gap: .1875rem .75rem; }
+    summary > :nth-child(2) { grid-column: 1; font-size: .8125rem; }
+    summary::after { grid-column: 2; grid-row: 1 / span 2; }
+    .activity { table-layout: fixed; }
+    .activity th, .activity td { padding-inline: .5rem; }
+    .activity th:first-child { width: 5.5rem; }
+    .activity th:nth-child(2) { width: 44%; }
+    .activity td { overflow-wrap: anywhere; }
+  }
+  @media (pointer: coarse) { .field input, button { min-height: 2.75rem; } }
 `;
 const styleHash = createHash('sha256').update(style).digest('base64');
 const privateHeaders = {
@@ -50,42 +196,90 @@ function escapeHtml(value) {
   })[character]);
 }
 
-function userForm(csrf, user) {
+function userForm(csrf, user, id = 'new') {
   const emailInput = user
     ? `<input type="hidden" name="email" value="${escapeHtml(user.email)}">`
-    : '<label>Email <input name="email" type="email" maxlength="254" required></label>';
+    : `<div class="field">
+      <label for="${id}-email">Email</label>
+      <input id="${id}-email" name="email" type="email" maxlength="254" autocomplete="email" required>
+    </div>`;
   const urlHint = user?.backendUrl
     ? 'Clear the URL and leave the token field blank to remove this assignment.'
     : 'Leave blank to save this user without a backend.';
   const tokenHint = user?.hasBackendToken
-    ? 'Leave blank to keep the saved token for this URL. Enter a new token if you’re replacing it or changing the URL.'
+    ? 'Leave blank to keep the saved token for this URL. A new URL needs a token.'
     : 'Enter the backend’s bearer token when you add a URL.';
 
-  return `<form action="/admin" method="post">
+  return `<form action="/admin" method="post" class="${user ? 'edit-form' : 'add-form'}">
     ${csrf}
     <input type="hidden" name="action" value="${user ? 'edit' : 'add'}">
     ${emailInput}
-    <label>MCP URL (optional)
-      <input type="url" name="backendUrl" maxlength="2048" value="${escapeHtml(user?.backendUrl)}" autocomplete="off">
-      <small>${urlHint}</small>
-    </label>
-    <label>Backend bearer token
-      <input type="password" name="backendToken" minlength="32" maxlength="4096" autocomplete="new-password">
-      <small>${tokenHint}</small>
-    </label>
-    <label><input type="checkbox" name="enabled" value="1" ${user?.enabled === false ? '' : 'checked'}> Allow access</label>
-    <button type="submit">${user ? 'Save changes' : 'Add user'}</button>
+    <div class="field">
+      <label for="${id}-url">MCP URL (optional)</label>
+      <input type="url" id="${id}-url" name="backendUrl" maxlength="2048" value="${escapeHtml(user?.backendUrl)}" autocomplete="off" aria-describedby="${id}-url-hint">
+      <small id="${id}-url-hint">${urlHint}</small>
+    </div>
+    <div class="field">
+      <label for="${id}-token">Bearer token</label>
+      <input type="password" id="${id}-token" name="backendToken" minlength="32" maxlength="4096" autocomplete="new-password" aria-describedby="${id}-token-hint">
+      <small id="${id}-token-hint">${tokenHint}</small>
+    </div>
+    <label class="access"><input type="checkbox" name="enabled" value="1" ${user?.enabled === false ? '' : 'checked'}> Allow access</label>
+    <button class="primary" type="submit">${user ? 'Save changes' : 'Add user'}</button>
   </form>`;
 }
 
-function render(res, csrfToken, users, { status = 200, notice, saved, close } = {}) {
-  const csrf = `<input type="hidden" name="csrf" value="${escapeHtml(csrfToken)}">`;
+function renderUsers(res, csrf, users, { status, notice, saved, close } = {}) {
   const list = users.length
-    ? `<ul>${users.map((user) => `<li><details>
-        <summary><span>${escapeHtml(user.email)}</span><span>${user.backendUrl ? 'Backend linked' : 'No backend'}${user.enabled ? '' : ' · Disabled'}</span></summary>
-        ${userForm(csrf, user)}
+    ? `<ul class="users">${users.map((user, index) => `<li><details>
+        <summary><span>${escapeHtml(user.email)}${user.enabled ? '' : '<small>Access disabled</small>'}</span><span>${user.backendUrl ? escapeHtml(user.backendUrl) : 'No backend'}</span></summary>
+        ${userForm(csrf, user, `user-${index}`)}
       </details></li>`).join('')}</ul>`
-    : '<p>No users added.</p>';
+    : '<p class="empty">No users added.</p>';
+  render(res, csrf, `
+    ${notice ? `<p role="alert">${escapeHtml(notice)}</p>` : ''}
+    ${saved ? '<p role="status">User saved.</p>' : ''}
+    <div class="layout">
+      <section class="panel" aria-labelledby="users-title"><h2 id="users-title">Users</h2>${list}</section>
+      <section class="panel" aria-labelledby="add-title"><h2 id="add-title">Add a user</h2>${userForm(csrf)}</section>
+    </div>`, { status, close });
+}
+
+function activityRow({ time, email, event, result, status, durationMs, warning }) {
+  const timestamp = time.toISOString();
+  const details = [
+    status != null && `HTTP ${status}`,
+    durationMs != null && `${durationMs} ms`,
+    warningLabels[warning],
+  ].filter(Boolean).join(' · ');
+  const outcome = resultLabels[result] ?? `${result[0].toUpperCase()}${result.slice(1).replaceAll('_', ' ')}`;
+  return `<tr>
+    <td><time datetime="${timestamp}">${timestamp.slice(11, 19)}<small>${timestamp.slice(0, 10)}</small></time></td>
+    <td class="activity-user">${escapeHtml(email ?? '—')}<small>${escapeHtml(eventLabels[event] ?? 'Relay event')}</small></td>
+    <td><span${result === 'ok' ? '' : ' class="error"'}>${escapeHtml(outcome)}</span>${details ? `<small>${escapeHtml(details)}</small>` : ''}</td>
+  </tr>`;
+}
+
+async function renderLogs(res, csrf, store) {
+  let entries;
+  try {
+    entries = await store.listActivity();
+  } catch {
+    render(res, csrf, '<p role="alert">Logs are temporarily unavailable.</p>', { logs: true, status: 503 });
+    return;
+  }
+  const activity = entries.length ? `<table class="activity" aria-labelledby="activity-title">
+    <thead><tr><th scope="col">Time (UTC)</th><th scope="col">User / event</th><th scope="col">Result</th></tr></thead>
+    <tbody>${entries.map(activityRow).join('')}</tbody>
+  </table>` : '<p class="empty">No recent activity.</p>';
+  render(res, csrf, `
+    <section class="panel" aria-labelledby="activity-title">
+      <h2 id="activity-title">Recent activity</h2>
+      ${activity}
+    </section>`, { logs: true });
+}
+
+function render(res, csrf, content, { status = 200, close, logs = false } = {}) {
   const page = `<!doctype html>
 <html lang="en">
 <head>
@@ -94,16 +288,19 @@ function render(res, csrfToken, users, { status = 200, notice, saved, close } = 
   <title>iMessage Relay Admin</title>
   <style>${style}</style>
 </head>
-<body><main>
+<body>
   <header>
     <h1>iMessage Relay Admin</h1>
     <form action="/admin/logout" method="post">${csrf}<button type="submit">Sign out</button></form>
   </header>
-  ${notice ? `<p role="alert">${escapeHtml(notice)}</p>` : ''}
-  ${saved ? '<p role="status">User saved.</p>' : ''}
-  <section><h2>Users</h2>${list}</section>
-  <section><h2>Add a user</h2>${userForm(csrf)}</section>
-</main></body>
+  <main>
+    <nav class="tabs" aria-label="Admin sections">
+      <a href="/admin"${logs ? '' : ' aria-current="page"'}>Users</a>
+      <a href="${LOGS_PATH}"${logs ? ' aria-current="page"' : ''}>Logs</a>
+    </nav>
+    ${content}
+  </main>
+</body>
 </html>`;
   res.writeHead(status, {
     ...privateHeaders,
@@ -200,9 +397,11 @@ async function saveUser(form, { store, validateBackendUrl }) {
 
 export async function adminPage(req, res, options) {
   const { store, csrfToken } = options;
+  const csrf = `<input type="hidden" name="csrf" value="${escapeHtml(csrfToken)}">`;
   if (req.method === 'GET') {
     const { searchParams } = new URL(req.url, 'http://localhost');
-    render(res, csrfToken, await store.listUsers(), { saved: searchParams.get('saved') === '1' });
+    if (searchParams.get('tab') === 'logs') await renderLogs(res, csrf, store);
+    else renderUsers(res, csrf, await store.listUsers(), { saved: searchParams.get('saved') === '1' });
     return;
   }
   if (req.method !== 'POST') {
@@ -218,7 +417,7 @@ export async function adminPage(req, res, options) {
     if (!(error instanceof FormError)) throw error;
     const close = error.status === 413 || error.status === 415;
     if (close) req.resume();
-    render(res, csrfToken, await store.listUsers(), { status: error.status, notice: error.message, close });
+    renderUsers(res, csrf, await store.listUsers(), { status: error.status, notice: error.message, close });
     return;
   }
 

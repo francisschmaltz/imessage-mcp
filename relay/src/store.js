@@ -1,5 +1,6 @@
 import { createCipheriv, createDecipheriv, createHmac, hkdfSync, randomBytes, randomUUID } from "node:crypto";
 import { errors } from "oidc-provider";
+import { ACTIVITY_LIMIT } from "./activity.js";
 import { normalizeEmail } from "./config.js";
 
 const NONCE_BYTES = 12;
@@ -109,6 +110,20 @@ export async function openStore(pool, stateKey) {
           PRIMARY KEY (kind, id)
         );
         CREATE INDEX IF NOT EXISTS relay_transient_expiration ON relay_transient_records (expires_at);
+        CREATE SEQUENCE IF NOT EXISTS relay_activity_id_seq;
+        CREATE TABLE IF NOT EXISTS relay_activity (
+          slot integer PRIMARY KEY CHECK (slot >= 0 AND slot < ${ACTIVITY_LIMIT}),
+          id bigint NOT NULL,
+          occurred_at timestamptz NOT NULL,
+          event text NOT NULL,
+          result text NOT NULL,
+          warning text,
+          status integer,
+          duration_ms integer
+        );
+        ALTER TABLE relay_activity
+          ADD COLUMN IF NOT EXISTS account_id text,
+          ADD COLUMN IF NOT EXISTS account_activity_id bigint;
       `);
       await client.query(
         "INSERT INTO relay_metadata VALUES ('key_check', $1) ON CONFLICT DO NOTHING",
@@ -327,6 +342,34 @@ export async function openStore(pool, stateKey) {
 
   return {
     listUsers, saveUser, bindIdentity, findUser, findBackend, adapter, putTransient,
+    async appendActivity({ time, event, result, warning, status, durationMs, accountId }) {
+      // Reusing slots bounds the table across allocations. A delayed write can't replace a newer one.
+      await pool.query(`
+        WITH next_activity AS (SELECT nextval('relay_activity_id_seq') AS id)
+        INSERT INTO relay_activity
+          (slot, id, occurred_at, event, result, warning, status, duration_ms, account_id, account_activity_id)
+        SELECT activity.id % ${ACTIVITY_LIMIT}, activity.id, $1, $2, $3, $4, $5, $6, users.id,
+          CASE WHEN users.id IS NOT NULL THEN activity.id END
+        FROM next_activity AS activity LEFT JOIN relay_users AS users ON users.id = $7
+        ON CONFLICT (slot) DO UPDATE SET
+          id = excluded.id, occurred_at = excluded.occurred_at, event = excluded.event,
+          result = excluded.result, warning = excluded.warning, status = excluded.status,
+          duration_ms = excluded.duration_ms, account_id = excluded.account_id,
+          account_activity_id = excluded.account_activity_id
+        WHERE relay_activity.id < excluded.id
+      `, [time, event, result, warning, status, durationMs, accountId]);
+    },
+    async listActivity() {
+      // A writer from an older allocation can reuse a slot without updating its attribution.
+      const { rows } = await pool.query(`
+        SELECT activity.occurred_at AS time, activity.event, activity.result, activity.warning,
+          activity.status, activity.duration_ms AS "durationMs", users.email
+        FROM relay_activity AS activity LEFT JOIN relay_users AS users
+          ON users.id = activity.account_id AND activity.id = activity.account_activity_id
+        ORDER BY activity.occurred_at DESC, activity.id DESC LIMIT ${ACTIVITY_LIMIT}
+      `);
+      return rows;
+    },
     async getTransient(kind, id) {
       const key = index(`transient:${kind}`, id);
       const { rows: [row] } = await pool.query(`

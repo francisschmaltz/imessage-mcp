@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
-import { randomBytes } from "node:crypto";
+import { randomBytes, randomUUID } from "node:crypto";
 import { test } from "node:test";
+import { ACTIVITY_LIMIT, createActivityLogger } from "../src/activity.js";
 import { openStore } from "../src/store.js";
 import { databaseTest, testDatabase } from "./postgres.js";
 
@@ -9,6 +10,85 @@ const OTHER = "other@relay.example";
 const BACKEND_URL = "https://mac.example/mcp";
 const BACKEND_TOKEN = "synthetic-mac-token-distinct-from-payload";
 const LOGIN = { email: EMAIL, issuer: "https://duo.example", subject: "synthetic-user" };
+
+test("bounds shared recent activity and keeps only allowlisted metadata", databaseTest, async (t) => {
+  const { newPool } = await testDatabase(t);
+  const key = randomBytes(32);
+  const firstPool = newPool();
+  const first = await openStore(firstPool, key);
+  const second = await openStore(newPool(), key);
+  t.after(() => Promise.all([first.close(), second.close()]));
+  const output = [];
+  const logger = createActivityLogger({ store: first, log: entry => output.push(entry) });
+  const otherLogger = createActivityLogger({ store: second, log: entry => output.push(entry) });
+
+  for (let index = 0; index < ACTIVITY_LIMIT; index++) {
+    const writer = index % 2 ? otherLogger : logger;
+    writer.log({ event: "mcp_request", result: "ok", status: 200 });
+  }
+  await Promise.all([logger.drain(), otherLogger.drain()]);
+  logger.log({ event: "mcp_request", result: BACKEND_TOKEN, body: "synthetic message" });
+  logger.log({
+    event: "mcp_request", result: "upstream_timeout", status: 504, durationMs: 95_000,
+    warning: "backend_http", email: EMAIL, accountId: "example-id", token: BACKEND_TOKEN, body: "synthetic message",
+  });
+  await logger.drain();
+
+  const activity = await second.listActivity();
+  assert.equal(activity.length, ACTIVITY_LIMIT);
+  const { rows: [{ count }] } = await firstPool.query("SELECT count(*)::int FROM relay_activity");
+  assert.equal(count, ACTIVITY_LIMIT);
+  assert.ok(activity[0].time instanceof Date);
+  assert.deepEqual({ ...activity[0], time: undefined }, {
+    time: undefined, event: "mcp_request", result: "upstream_timeout", status: 504,
+    durationMs: 95_000, warning: "backend_http", email: null,
+  });
+  assert.ok(activity.slice(1).every(row => row.result === "ok"));
+  assert.equal(output.length, ACTIVITY_LIMIT + 2);
+});
+
+test("attributes activity to a known account and preserves older rows without one", databaseTest, async (t) => {
+  const { newPool } = await testDatabase(t);
+  const key = randomBytes(32);
+  const initialPool = newPool();
+  const initial = await openStore(initialPool, key);
+  await initial.appendActivity({ time: new Date(0), event: "mcp_request", result: "unauthorized" });
+  await initialPool.query("ALTER TABLE relay_activity DROP COLUMN account_id, DROP COLUMN account_activity_id");
+
+  const store = await openStore(newPool(), key);
+  t.after(() => Promise.all([initial.close(), store.close()]));
+  const account = await store.bindIdentity(LOGIN, { admin: true });
+  const logger = createActivityLogger({ store, log: () => {} });
+  logger.log({ event: "admin_sign_in", result: "ok", accountId: randomUUID(), email: OTHER });
+  logger.log({ event: "mcp_sign_in", result: "ok", accountId: account.id, email: OTHER });
+  await logger.drain();
+
+  const rows = await store.listActivity();
+  assert.deepEqual(rows.map(({ event, email }) => [event, email]), [
+    ["mcp_sign_in", EMAIL],
+    ["admin_sign_in", null],
+    ["mcp_request", null],
+  ]);
+  assert.ok(rows.every(row => !("accountId" in row)));
+});
+
+test("ignores attribution from a slot that an older writer reused", databaseTest, async (t) => {
+  const { newPool } = await testDatabase(t);
+  const pool = newPool();
+  const store = await openStore(pool, randomBytes(32));
+  t.after(() => store.close());
+  const account = await store.bindIdentity(LOGIN, { admin: true });
+  await store.appendActivity({ time: new Date(), event: "admin_sign_in", result: "ok", accountId: account.id });
+  assert.equal((await store.listActivity())[0].email, EMAIL);
+
+  await pool.query(`
+    UPDATE relay_activity SET
+      id = id + $1::bigint, occurred_at = clock_timestamp(), event = 'mcp_request', result = 'unauthorized'
+  `, [ACTIVITY_LIMIT]);
+  const [activity] = await store.listActivity();
+  assert.equal(activity.result, "unauthorized");
+  assert.equal(activity.email, null);
+});
 
 async function storeFor(t) {
   const { newPool } = await testDatabase(t);

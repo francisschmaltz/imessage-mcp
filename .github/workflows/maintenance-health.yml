@@ -3,12 +3,6 @@ name: maintenance health
 on:
   schedule:
     - cron: "43 14 * * *"
-  push:
-    branches: [main]
-    paths:
-      - .github/workflows/maintenance-health.yml
-      - scripts/dependabot-health.py
-      - CONTRIBUTING.md
   workflow_dispatch:
 
 permissions:

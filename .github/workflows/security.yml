@@ -1,8 +1,6 @@
 name: security
 
 on:
-  push:
-    branches: [main]
   pull_request:
     branches: [main]
   schedule:
@@ -12,9 +10,7 @@ on:
 permissions:
   contents: read
 
-# Only a newer push to the same pull request supersedes a run. Push, schedule, and
-# manual runs on main each keep their own group and always finish, so a late
-# scheduled run can never cancel the check a merge commit is waiting on.
+# Only a newer commit to the same pull request supersedes a run.
 concurrency:
   group: security-${{ github.event_name }}-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}

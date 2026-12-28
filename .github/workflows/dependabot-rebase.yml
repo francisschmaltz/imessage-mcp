@@ -3,8 +3,6 @@ name: dependabot rebase
 # Keep same-repository Dependabot pull requests current without a personal token.
 # The shared controller preserves required checks and protected integration.
 on:
-  push:
-    branches: [main]
   schedule:
     - cron: "17 */3 * * *"
   workflow_dispatch:

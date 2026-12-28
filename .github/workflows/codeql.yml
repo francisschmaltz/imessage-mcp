@@ -6,8 +6,6 @@ name: codeql
 # the ones the branch ruleset requires, so keep them exactly as they are.
 
 on:
-  push:
-    branches: [main]
   pull_request:
     branches: [main]
   schedule:

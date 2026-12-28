@@ -3,6 +3,7 @@ import { createHash, randomBytes } from "node:crypto";
 import { once } from "node:events";
 import { createServer, request } from "node:http";
 import test from "node:test";
+import { createActivityLogger } from "../src/activity.js";
 import { createRelay, DUO_CALLBACK } from "../src/app.js";
 import { loadConfig } from "../src/config.js";
 import { openStore } from "../src/store.js";
@@ -100,12 +101,18 @@ async function start(t) {
     },
   };
   const logs = [];
-  const startRelay = data => listen(t, createRelay({ config, store: data, duo, log: entry => logs.push(entry) }));
+  const activityLoggers = [];
+  const startRelay = data => {
+    const activity = createActivityLogger({ store: data, log: entry => logs.push(entry) });
+    activityLoggers.push(activity);
+    return listen(t, createRelay({ config, store: data, duo, log: activity.log }));
+  };
   const endpoint = await startRelay(store);
   async function anotherRelay() {
     return startRelay(await openStore(newPool(), config.stateKey));
   }
-  return { store, backends, endpoint, macRequests, logs, anotherRelay };
+  const drainActivity = () => Promise.all(activityLoggers.map(activity => activity.drain()));
+  return { store, backends, endpoint, macRequests, logs, anotherRelay, drainActivity };
 }
 
 async function followDuo(client, duoRedirect, name) {
@@ -186,7 +193,7 @@ function callMcp(client, token) {
 }
 
 test("one Open WebUI client gets isolated grants with shared state, refresh and revocation", databaseTest, async t => {
-  const { store, endpoint, backends, macRequests, logs, anotherRelay } = await start(t);
+  const { store, endpoint, backends, macRequests, logs, anotherRelay, drainActivity } = await start(t);
   const client = browser(endpoint);
   const res = await callMcp(client);
   assert.equal(res.status, 401);
@@ -213,6 +220,32 @@ test("one Open WebUI client gets isolated grants with shared state, refresh and 
   assert.equal(logs.filter(entry => entry.result === "ok" && entry.warning === "backend_http").length, 2);
   assert.doesNotMatch(JSON.stringify(logs), /synthetic-body|example\.test|synthetic-backend-token/);
 
+  const logsPath = "/admin?tab=logs";
+  assert.equal((await replacement(logsPath)).status, 303);
+  assert.equal((await followDuo(replacement, await replacement(logsPath), "admin")).status, 303);
+  await drainActivity();
+  const activityPage = await replacement(logsPath);
+  assert.equal(activityPage.status, 200);
+  assert.equal(activityPage.headers.get("cache-control"), "no-store");
+  const activityMarkup = await activityPage.text();
+  assert.match(activityMarkup, /aria-current="page">Logs</);
+  const activityRows = [...activityMarkup.matchAll(/<tr>.*?<\/tr>/gs)].map(([row]) => row);
+  for (const name of ["first", "second"]) {
+    assert.ok(activityRows.some(row => row.includes(`${name}@example.test<small>MCP request`) &&
+      /HTTP 200 · \d+ ms · Plain HTTP/.test(row)));
+    assert.ok(activityRows.some(row => row.includes(`${name}@example.test<small>MCP sign-in`)));
+  }
+  assert.ok(activityRows.some(row => row.includes("admin@example.test<small>Admin sign-in")));
+  assert.ok(activityRows.some(row => row.includes("—<small>MCP request") && /Unauthorized.*HTTP 401/s.test(row)));
+  assert.doesNotMatch(activityMarkup, /synthetic-body|https?:\/\/|synthetic-backend-token/);
+  for (const token of [first, second]) {
+    assert.ok(!activityMarkup.includes(token.access_token));
+    assert.ok(!activityMarkup.includes(token.refresh_token));
+  }
+  for (const { accountId } of logs) {
+    if (accountId) assert.ok(!activityMarkup.includes(accountId));
+  }
+
   const renewed = await tokenRequest(client, { grant_type: "refresh_token", refresh_token: first.refresh_token });
   assert.equal(renewed.status, 200, await renewed.clone().text());
   const refreshed = await renewed.json();
@@ -226,10 +259,11 @@ test("one Open WebUI client gets isolated grants with shared state, refresh and 
   await store.saveUser({ email: "invited@example.test", enabled: true });
   assert.equal((await connect(client, "invited")).location.searchParams.get("error"), "access_denied");
   assert.equal(macRequests.length, 2);
+  await drainActivity();
 });
 
 test("Duo admin login, CSRF-protected logout and non-admin denial", databaseTest, async t => {
-  const { endpoint, store } = await start(t);
+  const { endpoint, store, drainActivity } = await start(t);
   const client = browser(endpoint);
   assert.equal((await followDuo(client, await client("/admin"), "first")).status, 403);
   const callback = await followDuo(client, await client("/admin"), "admin");
@@ -264,4 +298,5 @@ test("Duo admin login, CSRF-protected logout and non-admin denial", databaseTest
   assert.equal((await logout("wrong")).status, 403);
   assert.equal((await logout(csrf)).status, 200);
   assert.equal((await client("/admin")).status, 303);
+  await drainActivity();
 });

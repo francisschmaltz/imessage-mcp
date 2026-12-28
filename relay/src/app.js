@@ -93,7 +93,7 @@ export function createRelay({ config, store, duo, log = () => {} }) {
     const session = randomId();
     await store.putTransient("admin", session, { email: account.email, csrf: randomId() }, ADMIN_TTL);
     setCookie(res, ADMIN_COOKIE, session, ADMIN_TTL);
-    log({ event: "admin_sign_in", result: "ok" });
+    log({ event: "admin_sign_in", result: "ok", accountId: account.id });
     redirect(res, "/admin");
   }
 
@@ -117,7 +117,7 @@ export function createRelay({ config, store, duo, log = () => {} }) {
         return;
       }
       const result = await store.takeTransient("duo-result", uid);
-      log({ event: "mcp_sign_in", result: result?.accountId ? "ok" : "denied" });
+      log({ event: "mcp_sign_in", result: result?.accountId ? "ok" : "denied", accountId: result?.accountId });
       await provider.interactionFinished(req, res, result?.accountId
         ? { login: { accountId: result.accountId } }
         : { error: "access_denied", error_description: "No enabled MCP backend is assigned to this Duo account." },

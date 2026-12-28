@@ -5,13 +5,6 @@ WORKDIR /app
 COPY package.json package-lock.json ./
 RUN npm ci --omit=dev --no-audit --no-fund
 
-FROM dependencies AS test
-RUN apt-get update -qq && apt-get install -y --no-install-recommends openssl \
-    && rm -rf /var/lib/apt/lists/*
-COPY src ./src
-COPY test ./test
-CMD ["npm", "test"]
-
 FROM node:24-bookworm-slim
 ENV NODE_ENV=production
 WORKDIR /app

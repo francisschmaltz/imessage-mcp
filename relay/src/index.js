@@ -1,4 +1,5 @@
 import pg from "pg";
+import { createActivityLogger } from "./activity.js";
 import { createRelay, DUO_CALLBACK } from "./app.js";
 import { loadConfig } from "./config.js";
 import { createDuo } from "./duo.js";
@@ -26,10 +27,12 @@ async function main() {
   });
   pool.on("error", () => log({ event: "storage", result: "connection_lost" }));
   let store;
+  let activity;
   let server;
   try {
     store = await openStore(pool, config.stateKey);
-    server = createRelay({ config, store, duo, log });
+    activity = createActivityLogger({ store, log });
+    server = createRelay({ config, store, duo, log: activity.log });
   } catch (error) {
     await pool.end();
     throw error;
@@ -42,7 +45,7 @@ async function main() {
   prune.unref();
   function closeStore() {
     clearInterval(prune);
-    store.close().catch(() => log({ event: "storage", result: "close_failed" }));
+    activity.drain().then(() => store.close()).catch(() => log({ event: "storage", result: "close_failed" }));
   }
   server.once("error", () => {
     log({ event: "startup", result: "listener_failed" });
