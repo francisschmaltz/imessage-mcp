@@ -6,6 +6,7 @@ this file follows [keep a changelog](https://keepachangelog.com/en/1.1.0/), and 
 
 ### added
 
+- `server_status` reports keyword index memory usage and limits, and semantic index size, in MB alongside byte counts.
 - Page through live incoming unread messages, including attachment-only messages, without changing their read state.
 - Search on Apple Silicon with ordinary questions in full privacy mode. Combine exact phrases and local semantic matches, use contact names and nicknames, and return verified messages, nearby thread context, and attachment IDs. A relevant message can come from another participant in the named person's conversation.
 - Allow an explicit `--bind 0.0.0.0` for authenticated HTTP on a private network. Loopback remains the default.

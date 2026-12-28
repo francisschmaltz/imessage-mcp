@@ -103,6 +103,10 @@ function resultBytes(result: CallToolResult): number {
   return result.content.reduce((total, block) => total + (block.type === "text" ? Buffer.byteLength(block.text, "utf8") : 0), 0);
 }
 
+function sizeInMegabytes(bytes: number): number {
+  return Math.round(bytes / 100_000) / 10;
+}
+
 // Adds a warning to an already-built result, keeping the JSON text block, which
 // clients that read only content rely on, identical to structuredContent.
 function withWarning(result: CallToolResult, warning: { code: string; message: string }): CallToolResult {
@@ -428,6 +432,8 @@ export class LocalToolRuntime {
     const request = this.database.request();
     try {
       const detectedServices = this.detectedServices(request);
+      const index = this.search.state();
+      const semantic = privacy === "full" ? this.semantic?.status() : undefined;
       return successResult({
         tool: "server_status",
         privacy,
@@ -442,8 +448,14 @@ export class LocalToolRuntime {
           schema_capabilities: request.capabilities,
           conversation_membership: this.membershipStatus(request),
           contacts: this.contacts.status(),
-          index_state: this.search.state(),
-          ...(privacy === "full" && this.semantic ? { semantic_index: this.semantic.status() } : {}),
+          index_state: {
+            ...index,
+            memory_used_mb: sizeInMegabytes(index.memory_used_bytes),
+            memory_limit_mb: sizeInMegabytes(index.memory_limit_bytes),
+          },
+          ...(semantic ? {
+            semantic_index: { ...semantic, index_mb: sizeInMegabytes(semantic.index_bytes) },
+          } : {}),
           as_of: watermarkToken(request.asOf),
           update,
         },

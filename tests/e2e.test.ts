@@ -813,6 +813,15 @@ describe("semantic search over MCP", () => {
       contacts: { state: "available", count: 4 },
       semantic_index: { state: "ready" },
     });
+    const { index_state: keyword, semantic_index: semantic } = await readStatus() as {
+      index_state: { memory_used_bytes: number; memory_limit_bytes: number; memory_used_mb: number; memory_limit_mb: number };
+      semantic_index: { index_bytes: number; index_mb: number };
+    };
+    expect(keyword.memory_used_bytes).toBeGreaterThan(0);
+    expect(semantic.index_bytes).toBeGreaterThan(0);
+    expect(keyword.memory_used_mb).toBe(Number((keyword.memory_used_bytes / 1_000_000).toFixed(1)));
+    expect(keyword.memory_limit_mb).toBe(Number((keyword.memory_limit_bytes / 1_000_000).toFixed(1)));
+    expect(semantic.index_mb).toBe(Number((semantic.index_bytes / 1_000_000).toFixed(1)));
     const contact = structuredData(await callToolWithContract(client, {
       name: "resolve_contact", arguments: { query: "+15550000001" },
     }));

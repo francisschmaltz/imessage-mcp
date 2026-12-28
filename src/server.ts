@@ -67,6 +67,8 @@ const warningSchema = z.looseObject({
   message: z.string(),
   skipped_count: z.number().optional(),
 });
+const megabyteSizeSchema = z.number().nonnegative()
+  .describe("Size in decimal megabytes (1 MB = 1,000,000 bytes), rounded to one decimal place.");
 const semanticStatusSchema = z.object({
   state: z.enum(["building", "ready", "unavailable"]),
   windows: z.number(),
@@ -136,12 +138,14 @@ const serverStatusOutput = resultSchema(z.looseObject({
     indexed_messages: z.number(),
     memory_used_bytes: z.number(),
     memory_limit_bytes: z.number(),
+    memory_used_mb: megabyteSizeSchema,
+    memory_limit_mb: megabyteSizeSchema,
     cache_state: z.looseObject({
       state: z.enum(["disabled", "unavailable", "pending", "written", "restored", "write_failed"]),
       reason: z.string().optional(),
     }).optional(),
   }),
-  semantic_index: semanticStatusSchema.optional(),
+  semantic_index: semanticStatusSchema.extend({ index_mb: megabyteSizeSchema }).optional(),
   as_of: z.string(),
   update: z.object({
     status: z.enum(["current", "available", "unknown", "disabled"]),

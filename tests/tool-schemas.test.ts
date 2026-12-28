@@ -47,7 +47,11 @@ const SUCCESS: CallToolResult = {
         rcs: "unknown",
         tables: { message: ["ROWID", "guid"] },
       },
-      index_state: { state: "cold", indexed_messages: 0, memory_used_bytes: 0, memory_limit_bytes: 1024 },
+      index_state: {
+        state: "cold", indexed_messages: 0,
+        memory_used_bytes: 0, memory_limit_bytes: 536_870_912,
+        memory_used_mb: 0, memory_limit_mb: 536.9,
+      },
       as_of: "im2_synthetic",
     },
   },
