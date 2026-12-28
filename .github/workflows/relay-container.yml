@@ -1,0 +1,57 @@
+name: Publish relay container
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "relay/**"
+      - ".github/workflows/relay-container.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: publish-relay-container
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    if: github.repository == 'francisschmaltz/imessage-mcp' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      packages: write
+    services:
+      postgres:
+        image: postgres:18
+        env:
+          POSTGRES_USER: relay_test
+          POSTGRES_PASSWORD: relay_test
+          POSTGRES_DB: relay_test
+        ports:
+          - 5432/tcp
+        options: >-
+          --health-cmd "pg_isready -U relay_test -d relay_test"
+          --health-interval 5s --health-timeout 3s --health-retries 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - name: Test relay image
+        env:
+          TEST_DATABASE_URL: postgresql://relay_test:relay_test@127.0.0.1:${{ job.services.postgres.ports['5432'] }}/relay_test
+        run: |
+          docker buildx build --load --target test --tag imessage-relay:test ./relay
+          docker run --rm --network host --env TEST_DATABASE_URL imessage-relay:test
+      - name: Publish relay image
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          printf '%s' "$GHCR_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+          docker buildx build --push --platform linux/amd64,linux/arm64 --provenance=false \
+            --label "org.opencontainers.image.source=https://github.com/$GITHUB_REPOSITORY" \
+            --tag ghcr.io/francisschmaltz/imessage-relay:latest \
+            --tag "ghcr.io/francisschmaltz/imessage-relay:sha-$GITHUB_SHA" ./relay

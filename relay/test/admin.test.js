@@ -1,0 +1,162 @@
+import { createHash } from 'node:crypto';
+import { once } from 'node:events';
+import { createServer } from 'node:http';
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import { adminPage, verifyAdminForm } from '../src/admin.js';
+
+const csrf = 'synthetic-session-csrf';
+const backendToken = 'synthetic-token-for-tests-only-123';
+const backendUrl = 'https://mac.example.net/mcp';
+
+async function fixture(t, users = []) {
+  const saved = [];
+  const store = {
+    listUsers: () => users.map(({ backendToken, ...user }) => ({ ...user, hasBackendToken: Boolean(backendToken) })),
+    saveUser(user) {
+      saved.push(user);
+      const index = users.findIndex((previous) => previous.email === user.email);
+      const next = { ...user, backendToken: user.backendUrl ? user.backendToken ?? users[index]?.backendToken : undefined };
+      if (index === -1) users.push(next);
+      else users[index] = next;
+    },
+  };
+  const server = createServer(async (req, res) => {
+    try {
+      if (req.url === '/admin/logout') {
+        const verified = await verifyAdminForm(req, csrf);
+        res.writeHead(verified ? 204 : 403).end();
+        return;
+      }
+      await adminPage(req, res, {
+        store,
+        csrfToken: csrf,
+        validateBackendUrl(value) {
+          const url = new URL(value);
+          if (url.protocol !== 'https:' || url.username || url.password) throw new Error(`Invalid URL: ${value}`);
+          return url.href;
+        },
+      });
+    } catch {
+      res.writeHead(500).end();
+    }
+  }).listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  t.after(() => new Promise((resolve) => server.close(resolve)));
+  const endpoint = `http://127.0.0.1:${server.address().port}/admin`;
+  const submit = (fields = {}) => fetch(endpoint, {
+    method: 'POST',
+    redirect: 'manual',
+    body: new URLSearchParams({ action: 'add', email: 'new@example.net', csrf, enabled: '1', ...fields }),
+  });
+  return { endpoint, saved, submit, users };
+}
+
+test('admin page lists users, escapes values, and keeps stored tokens out of HTML', async (t) => {
+  const { endpoint } = await fixture(t, [
+    { email: 'a&b@example.net', enabled: true, backendUrl: 'https://mac.example.net/"archive', backendToken },
+    { email: 'unassigned@example.net', enabled: true, backendUrl: null },
+  ]);
+  const response = await fetch(endpoint);
+  const html = await response.text();
+  assert.equal(response.status, 200);
+  assert.equal(response.headers.get('cache-control'), 'no-store');
+  assert.equal(response.headers.get('referrer-policy'), 'no-referrer');
+  const style = html.match(/<style>([\s\S]*?)<\/style>/)[1];
+  const styleHash = createHash('sha256').update(style).digest('base64');
+  assert.ok(response.headers.get('content-security-policy').includes(`'sha256-${styleHash}'`));
+  assert.match(html, /a&amp;b@example\.net/);
+  assert.match(html, /https:\/\/mac\.example\.net\/&quot;archive/);
+  assert.match(html, /unassigned@example\.net<\/span><span>No backend/);
+  const urls = [...html.matchAll(/<input type="url"[^>]*\bvalue="([^"]*)"/g)].map((input) => input[1]);
+  assert.deepEqual(urls, ['https://mac.example.net/&quot;archive', '', '']);
+  assert.match(html, /Clear the URL and leave the token field blank to remove this assignment\./);
+  assert.match(html, /Leave blank to keep the saved token for this URL\./);
+  assert.match(html, /action="\/admin\/logout" method="post"/);
+  assert.ok(html.includes(`name="csrf" value="${csrf}"`));
+  assert.ok(!html.includes(backendToken));
+});
+
+test('admin adds an unassigned user and can link, edit, rotate, move, or remove their backend', async (t) => {
+  const { saved, submit, users } = await fixture(t);
+  const invitation = await submit({ email: '  User@Example.NET  ' });
+  assert.equal(invitation.status, 303);
+  assert.equal(invitation.headers.get('location'), '/admin?saved=1');
+  assert.deepEqual(saved[0], { email: 'user@example.net', enabled: true, backendUrl: null, backendToken: undefined });
+  assert.equal((await submit({ email: 'user@example.net' })).status, 409);
+
+  const linked = await submit({ action: 'edit', email: 'user@example.net', backendUrl, backendToken });
+  assert.equal(linked.status, 303);
+  assert.equal(users[0].backendToken, backendToken);
+  const unchanged = await submit({ action: 'edit', email: 'user@example.net', backendUrl, enabled: '0' });
+  assert.equal(unchanged.status, 303);
+  assert.equal(saved.at(-1).backendToken, undefined);
+  assert.equal(users[0].backendToken, backendToken);
+  assert.equal(users[0].enabled, false);
+
+  const editedUser = { action: 'edit', email: 'user@example.net' };
+  const rotatedToken = 'synthetic-rotated-backend-token-only';
+  assert.equal((await submit({ ...editedUser, backendUrl, backendToken: rotatedToken })).status, 303);
+  assert.equal(users[0].backendToken, rotatedToken);
+
+  const otherUrl = 'https://other.example.net/mcp';
+  assert.equal((await submit({ ...editedUser, backendUrl: otherUrl })).status, 400);
+  assert.equal(users[0].backendUrl, backendUrl);
+  assert.equal(users[0].backendToken, rotatedToken);
+  const otherToken = 'synthetic-other-backend-token-only';
+  assert.equal((await submit({ ...editedUser, backendUrl: otherUrl, backendToken: otherToken })).status, 303);
+  assert.equal(users[0].backendUrl, otherUrl);
+  assert.equal(users[0].backendToken, otherToken);
+
+  const unlinked = await submit({ ...editedUser, backendUrl: '' });
+  assert.equal(unlinked.status, 303);
+  assert.equal(users[0].backendUrl, null);
+  assert.equal(users[0].backendToken, undefined);
+});
+
+test('admin rejects invalid input without exposing submitted URL or token', async (t) => {
+  const { saved, submit } = await fixture(t);
+  const invalidUrl = 'https://synthetic-credential@mac.example.net/mcp';
+  const invalid = await submit({ backendUrl: invalidUrl, backendToken });
+  assert.equal(invalid.status, 400);
+  const html = await invalid.text();
+  assert.match(html, /Enter an HTTP or HTTPS backend URL ending in \/mcp\./);
+  assert.ok(!html.includes('synthetic-credential'));
+  assert.ok(!html.includes(backendToken));
+  assert.equal((await submit({ csrf: 'other-session' })).status, 403);
+  assert.equal(saved.length, 0);
+});
+
+test('admin limits POST body bytes and rejects duplicate fields', async (t) => {
+  const { endpoint, saved, submit } = await fixture(t);
+  assert.equal((await submit({ backendToken: 'a'.repeat(25 * 1024) })).status, 413);
+  const oversizedStream = await fetch(endpoint, {
+    method: 'POST',
+    headers: { 'content-type': 'application/x-www-form-urlencoded' },
+    body: new ReadableStream({
+      start(controller) {
+        const encoder = new TextEncoder();
+        controller.enqueue(encoder.encode(`csrf=${csrf}&email=`));
+        controller.enqueue(encoder.encode('a'.repeat(25 * 1024)));
+        controller.close();
+      },
+    }),
+    duplex: 'half',
+  });
+  assert.equal(oversizedStream.status, 413);
+  const duplicate = await fetch(endpoint, {
+    method: 'POST', body: new URLSearchParams([['csrf', csrf], ['csrf', csrf]]),
+  });
+  assert.equal(duplicate.status, 400);
+  assert.equal(saved.length, 0);
+});
+
+test('logout verifies the same form token without mutating user mappings', async (t) => {
+  const { endpoint, saved } = await fixture(t);
+  async function logout(token) {
+    return fetch(`${endpoint}/logout`, { method: 'POST', body: new URLSearchParams({ csrf: token }) });
+  }
+  assert.equal((await logout('other-session')).status, 403);
+  assert.equal((await logout(csrf)).status, 204);
+  assert.equal(saved.length, 0);
+});

@@ -1,0 +1,18 @@
+{
+  "name": "imessage-mcp-relay",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=24.16.0"
+  },
+  "scripts": {
+    "start": "node src/index.js",
+    "test": "node --test \"test/*.test.js\""
+  },
+  "dependencies": {
+    "oidc-provider": "9.16.4",
+    "openid-client": "6.9.1",
+    "pg": "8.22.0"
+  }
+}

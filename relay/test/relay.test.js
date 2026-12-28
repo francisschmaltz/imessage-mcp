@@ -1,0 +1,267 @@
+import assert from "node:assert/strict";
+import { createHash, randomBytes } from "node:crypto";
+import { once } from "node:events";
+import { createServer, request } from "node:http";
+import test from "node:test";
+import { createRelay, DUO_CALLBACK } from "../src/app.js";
+import { loadConfig } from "../src/config.js";
+import { openStore } from "../src/store.js";
+import { databaseTest, testDatabase } from "./postgres.js";
+
+const origin = "https://relay.example.test";
+const resource = `${origin}/mcp`;
+const redirectUri = "https://chat.example.test/oauth/clients/mcp:imessage/callback";
+const webuiSecret = "synthetic-client-secret-for-relay-tests";
+const duoIssuer = "https://duo.example.test/oidc/test";
+const scope = "imessage:read";
+
+async function listen(t, server) {
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  t.after(() => new Promise(resolve => server.close(resolve)));
+  return `http://127.0.0.1:${server.address().port}`;
+}
+
+function browser(endpoint) {
+  const cookies = new Map();
+  return async (url, options = {}) => {
+    const { pathname, search } = new URL(url, origin);
+    const requestCookies = [...cookies.values()].filter(item => pathname === item.path ||
+      pathname.startsWith(item.path.endsWith("/") ? item.path : `${item.path}/`));
+    const res = await new Promise((resolve, reject) => {
+      const req = request(`${endpoint}${pathname}${search}`, {
+        method: options.method,
+        headers: {
+          host: new URL(origin).host,
+          cookie: requestCookies.map(item => item.same).join("; "),
+          ...options.headers,
+        },
+      }, async response => {
+        try {
+          const chunks = [];
+          for await (const chunk of response) chunks.push(chunk);
+          const headers = Object.entries(response.headersDistinct)
+            .flatMap(([key, values]) => values.map(value => [key, value]));
+          resolve(new Response(Buffer.concat(chunks), { status: response.statusCode, headers }));
+        } catch (error) {
+          reject(error);
+        }
+      });
+      req.on("error", reject);
+      req.end(options.body?.toString());
+    });
+    for (const header of res.headers.getSetCookie()) {
+      const [same, ...attributes] = header.split(";").map(value => value.trim());
+      const name = same.split("=")[0];
+      const path = attributes.find(value => /^path=/i.test(value))?.slice(5) ?? "/";
+      const key = `${name} ${path}`;
+      if (attributes.some(value => /^max-age=0$/i.test(value)) || same.endsWith("=")) cookies.delete(key);
+      else cookies.set(key, { path, same });
+    }
+    return res;
+  };
+}
+
+async function start(t) {
+  const { newPool } = await testDatabase(t);
+  const macRequests = [];
+  const backends = await Promise.all(["first", "second"].map(async name => ({
+    name,
+    token: `synthetic-backend-token-for-${name}-user`,
+    url: `${await listen(t, createServer(async (req, res) => {
+      let bytes = "";
+      for await (const chunk of req) bytes += chunk;
+      macRequests.push({ name, authorization: req.headers.authorization, bytes });
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ jsonrpc: "2.0", id: 1, result: { backend: name } }));
+    }))}/mcp`,
+  })));
+  const config = loadConfig({
+    PUBLIC_BASE_URL: origin, DATABASE_URL: process.env.TEST_DATABASE_URL,
+    STATE_ENCRYPTION_KEY: randomBytes(32).toString("base64"),
+    DUO_OIDC_ISSUER: duoIssuer,
+    DUO_CLIENT_ID: "test-duo-relay", DUO_CLIENT_SECRET: "test-duo-secret",
+    OPEN_WEBUI_CLIENT_ID: "test-webui", OPEN_WEBUI_CLIENT_SECRET: webuiSecret,
+    OPEN_WEBUI_REDIRECT_URI: redirectUri, ADMIN_EMAILS: "admin@example.test",
+  });
+  const store = await openStore(newPool(), config.stateKey);
+  for (const { name, url, token } of backends) {
+    await store.saveUser({ email: `${name}@example.test`, enabled: true, backendUrl: url, backendToken: token });
+  }
+  const duo = {
+    async begin() {
+      const state = randomBytes(32).toString("base64url");
+      return { state, authorizationUrl: `${duoIssuer}/authorize?state=${state}` };
+    },
+    async complete(url, flow) {
+      assert.equal(url.searchParams.get("state"), flow.state);
+      const name = url.searchParams.get("code");
+      return { issuer: duoIssuer, email: `${name}@example.test`, subject: `duo-${name}` };
+    },
+  };
+  const logs = [];
+  const startRelay = data => listen(t, createRelay({ config, store: data, duo, log: entry => logs.push(entry) }));
+  const endpoint = await startRelay(store);
+  async function anotherRelay() {
+    return startRelay(await openStore(newPool(), config.stateKey));
+  }
+  return { store, backends, endpoint, macRequests, logs, anotherRelay };
+}
+
+async function followDuo(client, duoRedirect, name) {
+  assert.equal(duoRedirect.status, 303);
+  const location = new URL(duoRedirect.headers.get("location"));
+  assert.equal(location.origin, new URL(duoIssuer).origin);
+  const state = location.searchParams.get("state");
+  return client(`${DUO_CALLBACK}?${new URLSearchParams({ state, code: name })}`);
+}
+
+async function connect(client, name, { discoveryParams = true } = {}) {
+  const verifier = randomBytes(32).toString("base64url");
+  const challenge = createHash("sha256").update(verifier).digest("base64url");
+  const authorize = new URLSearchParams({
+    client_id: "test-webui", redirect_uri: redirectUri, response_type: "code", state: "synthetic-webui-state",
+    code_challenge: challenge, code_challenge_method: "S256",
+    ...(discoveryParams ? { resource, scope } : {}),
+  });
+  let res = await client(`/authorize?${authorize}`);
+  assert.equal(res.status, 303, await res.text());
+  res = await followDuo(client, await client(res.headers.get("location")), name);
+  for (let step = 0; step < 8; step++) {
+    if (res.status === 200) {
+      // oidc-provider submits this same-origin form when the Duo account changes.
+      const page = await res.text();
+      const action = new URL(page.match(/<form[^>]+action="([^"]+)"/)[1]);
+      assert.equal(action.href, `${origin}/session/end/confirm`);
+      const xsrf = page.match(/name="xsrf" value="([^"]+)"/)[1];
+      res = await client(action, {
+        method: "POST",
+        headers: { "content-type": "application/x-www-form-urlencoded" },
+        body: new URLSearchParams({ xsrf, logout: "yes" }),
+      });
+      continue;
+    }
+    assert.equal(res.status, 303, await res.text());
+    const location = new URL(res.headers.get("location"), origin);
+    if (location.origin !== origin) {
+      assert.equal(`${location.origin}${location.pathname}`, redirectUri);
+      assert.equal(location.searchParams.get("state"), authorize.get("state"));
+      return { location, verifier, discoveryParams };
+    }
+    res = await client(location);
+  }
+  assert.fail("OAuth flow did not return to Open WebUI");
+}
+
+function tokenRequest(client, params) {
+  return client("/token", {
+    method: "POST",
+    headers: { "content-type": "application/x-www-form-urlencoded" },
+    body: new URLSearchParams({ client_id: "test-webui", client_secret: webuiSecret, ...params }),
+  });
+}
+
+async function exchange(client, connected) {
+  const res = await tokenRequest(client, {
+    grant_type: "authorization_code", code: connected.location.searchParams.get("code"),
+    code_verifier: connected.verifier, redirect_uri: redirectUri,
+    ...(connected.discoveryParams ? { resource } : {}),
+  });
+  const data = await res.json();
+  assert.equal(res.status, 200, data.error_description);
+  assert.equal(data.scope, scope);
+  assert.ok(data.refresh_token);
+  return data;
+}
+
+function callMcp(client, token) {
+  return client("/mcp", {
+    method: "POST",
+    headers: {
+      "content-type": "application/json",
+      ...(token ? { authorization: `Bearer ${token}` } : {}),
+    },
+    body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { marker: "synthetic-body" } }),
+  });
+}
+
+test("one Open WebUI client gets isolated grants with shared state, refresh and revocation", databaseTest, async t => {
+  const { store, endpoint, backends, macRequests, logs, anotherRelay } = await start(t);
+  const client = browser(endpoint);
+  const res = await callMcp(client);
+  assert.equal(res.status, 401);
+  assert.match(res.headers.get("www-authenticate"), /oauth-protected-resource\/mcp/);
+  const meta = await (await client("/.well-known/oauth-protected-resource/mcp")).json();
+  assert.deepEqual(meta.authorization_servers, [origin]);
+  assert.equal(meta.resource, resource);
+  const discovery = await (await client("/.well-known/oauth-authorization-server")).json();
+  assert.equal(discovery.authorization_endpoint, `${origin}/authorize`);
+  assert.deepEqual(discovery.token_endpoint_auth_methods_supported, ["client_secret_post"]);
+
+  // Use the same browser to test that a second Open WebUI Connect goes back to Duo.
+  const firstGrant = await connect(client, "first");
+  const first = await exchange(client, firstGrant);
+  const second = await exchange(client, await connect(client, "second", { discoveryParams: false }));
+  const replacement = browser(await anotherRelay());
+  for (const [name, token] of [["first", first.access_token], ["second", second.access_token]]) {
+    const result = await callMcp(replacement, token);
+    assert.equal(result.status, 200, await result.clone().text());
+    assert.equal((await result.json()).result.backend, name);
+  }
+  assert.deepEqual(macRequests.map(req => req.authorization), backends.map(backend => `Bearer ${backend.token}`));
+  assert.equal(macRequests.length, 2);
+  assert.equal(logs.filter(entry => entry.result === "ok" && entry.warning === "backend_http").length, 2);
+  assert.doesNotMatch(JSON.stringify(logs), /synthetic-body|example\.test|synthetic-backend-token/);
+
+  const renewed = await tokenRequest(client, { grant_type: "refresh_token", refresh_token: first.refresh_token });
+  assert.equal(renewed.status, 200, await renewed.clone().text());
+  const refreshed = await renewed.json();
+  assert.ok(refreshed.refresh_token);
+  await store.saveUser({ email: "first@example.test", enabled: false, backendUrl: backends[0].url });
+  assert.equal((await callMcp(replacement, refreshed.access_token)).status, 401);
+  const blocked = await tokenRequest(client, { grant_type: "refresh_token", refresh_token: refreshed.refresh_token });
+  assert.equal(blocked.status, 400);
+  assert.equal(macRequests.length, 2);
+  assert.equal((await connect(client, "uninvited")).location.searchParams.get("error"), "access_denied");
+  await store.saveUser({ email: "invited@example.test", enabled: true });
+  assert.equal((await connect(client, "invited")).location.searchParams.get("error"), "access_denied");
+  assert.equal(macRequests.length, 2);
+});
+
+test("Duo admin login, CSRF-protected logout and non-admin denial", databaseTest, async t => {
+  const { endpoint, store } = await start(t);
+  const client = browser(endpoint);
+  assert.equal((await followDuo(client, await client("/admin"), "first")).status, 403);
+  const callback = await followDuo(client, await client("/admin"), "admin");
+  assert.equal(callback.headers.get("location"), "/admin");
+  const page = await client("/admin");
+  assert.equal(page.status, 200);
+  const markup = await page.text();
+  assert.match(markup, /first@example\.test/);
+  assert.doesNotMatch(markup, /synthetic-backend-token/);
+  const csrf = markup.match(/name="csrf" value="([^"]+)"/)[1];
+  for (const protocol of ["http", "https"]) {
+    const backendUrl = `${protocol}://mac-${protocol}.example.test/mcp`;
+    const email = `${protocol}@example.test`;
+    const saved = await client("/admin", {
+      method: "POST",
+      headers: { "content-type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({
+        action: "add", csrf, email, backendUrl, enabled: "1",
+        backendToken: "synthetic-backend-token-for-admin-test",
+      }),
+    });
+    assert.equal(saved.status, 303, await saved.text());
+    assert.deepEqual((await store.listUsers()).find(user => user.email === email), {
+      email, enabled: true, backendUrl, hasBackendToken: true,
+    });
+  }
+  const logout = value => client("/admin/logout", {
+    method: "POST",
+    headers: { "content-type": "application/x-www-form-urlencoded" },
+    body: new URLSearchParams({ csrf: value }),
+  });
+  assert.equal((await logout("wrong")).status, 403);
+  assert.equal((await logout(csrf)).status, 200);
+  assert.equal((await client("/admin")).status, 303);
+});

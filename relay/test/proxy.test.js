@@ -1,0 +1,211 @@
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { createServer, request } from "node:http";
+import { createServer as createHttpsServer } from "node:https";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { test } from "node:test";
+import { proxyMcp } from "../src/proxy.js";
+
+const BACKEND_TOKEN = "synthetic-admin-backend-token-12345";
+const JSON_HEADERS = { "content-type": "application/json" };
+const MESSAGE = ' {"jsonrpc":"2.0", "id":1, "method":"tools/list"} ';
+
+async function serve(t, handler, tls) {
+  const server = tls ? createHttpsServer(tls, handler) : createServer(handler);
+  await new Promise((resolve, reject) => {
+    server.once("error", reject);
+    server.listen(0, "127.0.0.1", resolve);
+  });
+  t.after(() => new Promise((resolve) => {
+    server.close(resolve);
+    server.closeAllConnections();
+  }));
+  return `${tls ? "https" : "http"}://127.0.0.1:${server.address().port}/mcp`;
+}
+
+async function startProxy(t, handler, tls) {
+  const backendUrl = await serve(t, handler, tls);
+  const codes = [];
+  const warnings = [];
+  const relayUrl = await serve(t, async (req, res) => {
+    codes.push(await proxyMcp(req, res, { url: backendUrl, token: BACKEND_TOKEN }, warning => warnings.push(warning)));
+  });
+  return { codes, warnings, relayUrl, backendUrl };
+}
+
+function post(url, body = MESSAGE, headers = JSON_HEADERS) {
+  return fetch(url, { method: "POST", body, headers });
+}
+
+test("forwards the MCP envelope unmodified and replaces the caller credentials", async (t) => {
+  const responseBody = '{ "jsonrpc":"2.0", "id":1, "result":{"tools":[]} }';
+  let seen;
+  const { codes, warnings, relayUrl, backendUrl } = await startProxy(t, async (req, res) => {
+    const chunks = [];
+    for await (const chunk of req) chunks.push(chunk);
+    seen = { method: req.method, path: req.url, headers: req.headers, body: Buffer.concat(chunks).toString() };
+    res.writeHead(200, {
+      ...JSON_HEADERS,
+      "set-cookie": "private-cookie=internal",
+      "www-authenticate": `Bearer secret="${BACKEND_TOKEN}"`,
+      "x-upstream-url": backendUrl,
+    });
+    res.end(responseBody);
+  });
+
+  const response = await post(relayUrl, MESSAGE, {
+    ...JSON_HEADERS,
+    authorization: "Bearer synthetic-relay-token",
+    cookie: "relay_session=synthetic",
+    origin: "https://client.example",
+    "x-forwarded-for": "192.0.2.10",
+    "mcp-protocol-version": "2026-07-28",
+    "mcp-method": "tools/list",
+    "mcp-name": "synthetic-tool",
+    accept: "application/json, text/event-stream",
+  });
+  assert.equal(response.status, 200);
+  assert.equal(await response.text(), responseBody);
+  assert.equal(response.headers.get("cache-control"), "no-store");
+  for (const header of ["set-cookie", "www-authenticate", "x-upstream-url"]) {
+    assert.equal(response.headers.get(header), null);
+  }
+  assert.equal(seen.method, "POST");
+  assert.equal(seen.path, "/mcp");
+  assert.equal(seen.body, MESSAGE);
+  assert.equal(seen.headers.host, new URL(backendUrl).host);
+  assert.equal(seen.headers.authorization, `Bearer ${BACKEND_TOKEN}`);
+  assert.equal(seen.headers["mcp-protocol-version"], "2026-07-28");
+  assert.equal(seen.headers["mcp-method"], "tools/list");
+  assert.equal(seen.headers["mcp-name"], "synthetic-tool");
+  assert.equal(seen.headers.accept, "application/json, text/event-stream");
+  for (const header of ["cookie", "origin", "x-forwarded-for"]) {
+    assert.equal(seen.headers[header], undefined);
+  }
+  assert.deepEqual(codes, ["ok"]);
+  assert.deepEqual(warnings, ["backend_http"]);
+});
+
+test("forwards to a self-signed HTTPS backend and warns without changing default TLS verification", async (t) => {
+  const directory = mkdtempSync(join(tmpdir(), "imessage-relay-tls-"));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const key = join(directory, "key.pem");
+  const cert = join(directory, "cert.pem");
+  execFileSync("openssl", [
+    "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1", "-subj", "/CN=127.0.0.1",
+    "-addext", "subjectAltName=IP:127.0.0.1", "-keyout", key, "-out", cert,
+  ], { stdio: "ignore" });
+
+  const seen = [];
+  const result = { jsonrpc: "2.0", id: 1, result: { tools: [] } };
+  const { codes, warnings, relayUrl, backendUrl } = await startProxy(t, async (req, res) => {
+    const chunks = [];
+    for await (const chunk of req) chunks.push(chunk);
+    seen.push({ authorization: req.headers.authorization, body: Buffer.concat(chunks).toString() });
+    res.writeHead(200, JSON_HEADERS).end(JSON.stringify(result));
+  }, { key: readFileSync(key), cert: readFileSync(cert) });
+
+  const response = await post(relayUrl);
+  assert.equal(response.status, 200);
+  assert.deepEqual(await response.json(), result);
+  await assert.rejects(post(backendUrl), error => error.cause?.code === "DEPTH_ZERO_SELF_SIGNED_CERT");
+  assert.deepEqual(seen, [{ authorization: `Bearer ${BACKEND_TOKEN}`, body: MESSAGE }]);
+  assert.deepEqual(codes, ["ok"]);
+  assert.deepEqual(warnings, ["backend_untrusted_certificate"]);
+});
+
+test("preserves empty notifications and JSON protocol failures", async (t) => {
+  let count = 0;
+  const { codes, relayUrl } = await startProxy(t, (req, res) => {
+    req.resume();
+    if (++count === 1) {
+      res.writeHead(202).end();
+      return;
+    }
+    res.writeHead(429, { ...JSON_HEADERS, "retry-after": "60" });
+    res.end('{"error":"rate_limited"}');
+  });
+  const notification = await post(relayUrl, '{"jsonrpc":"2.0","method":"notifications/initialized"}');
+  assert.equal(notification.status, 202);
+  assert.equal(await notification.text(), "");
+  const rateLimited = await post(relayUrl);
+  assert.equal(rateLimited.status, 429);
+  assert.equal(rateLimited.headers.get("retry-after"), "60");
+  assert.deepEqual(await rateLimited.json(), { error: "rate_limited" });
+  assert.deepEqual(codes, ["ok", "upstream_error"]);
+});
+
+test("keeps backend auth failures, redirect targets and non-JSON responses private", async (t) => {
+  let redirectCalls = 0;
+  const redirectUrl = await serve(t, (req, res) => {
+    redirectCalls++;
+    res.end();
+  });
+  let responseIndex = 0;
+  const { relayUrl, codes } = await startProxy(t, (req, res) => {
+    req.resume();
+    const responses = [
+      [401, { "www-authenticate": `Bearer secret="${BACKEND_TOKEN}"` }, BACKEND_TOKEN],
+      [307, { location: redirectUrl }, redirectUrl],
+      [200, { "content-type": "text/event-stream" }, `data: ${BACKEND_TOKEN}`],
+      [200, JSON_HEADERS, `private invalid body ${BACKEND_TOKEN}`],
+    ];
+    const [status, headers, body] = responses[responseIndex++];
+    res.writeHead(status, headers).end(body);
+  });
+
+  const errors = ["upstream_auth_failed", "upstream_error", "upstream_invalid_response", "upstream_invalid_response"];
+  for (const error of errors) {
+    const response = await post(relayUrl);
+    assert.equal(response.status, 502);
+    assert.equal(response.headers.get("location"), null);
+    assert.equal(response.headers.get("www-authenticate"), null);
+    assert.deepEqual(await response.json(), { error });
+  }
+  assert.equal(redirectCalls, 0);
+  assert.deepEqual(codes, errors);
+});
+
+test("rejects unsupported methods, encodings and oversized inbound bodies before contacting a backend", async (t) => {
+  let calls = 0;
+  const { relayUrl, codes } = await startProxy(t, (req, res) => {
+    calls++;
+    res.writeHead(202).end();
+  });
+  const get = await fetch(relayUrl);
+  assert.equal(get.status, 405);
+  assert.equal(get.headers.get("allow"), "POST");
+  const encoded = await post(relayUrl, MESSAGE, { ...JSON_HEADERS, "content-encoding": "gzip" });
+  assert.equal(encoded.status, 415);
+  const tooLarge = await post(relayUrl, Buffer.alloc(256 * 1024 + 1));
+  assert.equal(tooLarge.status, 413);
+
+  const chunkedStatus = await new Promise((resolve, reject) => {
+    const incoming = request(relayUrl, { method: "POST", headers: JSON_HEADERS }, (response) => {
+      response.resume();
+      resolve(response.statusCode);
+    });
+    incoming.once("error", reject);
+    incoming.write(Buffer.alloc(256 * 1024));
+    incoming.end("0");
+  });
+  assert.equal(chunkedStatus, 413);
+  assert.equal(calls, 0);
+  assert.deepEqual(codes, ["method_not_allowed", "unsupported_media_type", "request_too_large", "request_too_large"]);
+  await Promise.all([get.body.cancel(), encoded.body.cancel(), tooLarge.body.cancel()]);
+});
+
+test("bounds a chunked backend response", async (t) => {
+  const { relayUrl, codes } = await startProxy(t, (req, res) => {
+    req.resume();
+    res.writeHead(200, JSON_HEADERS);
+    res.write(Buffer.alloc(4 * 1024 * 1024));
+    res.end("0");
+  });
+  const response = await post(relayUrl);
+  assert.equal(response.status, 502);
+  assert.deepEqual(await response.json(), { error: "upstream_response_too_large" });
+  assert.deepEqual(codes, ["upstream_response_too_large"]);
+});
