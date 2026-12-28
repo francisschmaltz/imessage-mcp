@@ -101,6 +101,43 @@ function linkUser(store, user = {}) {
   return store.saveUser({ email: EMAIL, enabled: true, backendUrl: BACKEND_URL, backendToken: BACKEND_TOKEN, ...user });
 }
 
+test("shares host status across stores and discards stale checks", databaseTest, async (t) => {
+  const { newPool } = await testDatabase(t);
+  const key = randomBytes(32);
+  const first = await openStore(newPool(), key);
+  const replacement = await openStore(newPool(), key);
+  t.after(() => Promise.all([first.close(), replacement.close()]));
+  await linkUser(first, { enabled: false });
+  await first.saveUser({ email: OTHER, enabled: true });
+  assert.deepEqual(await first.listHostChecks(), [EMAIL]);
+  assert.equal(await first.getHostCheck(OTHER), undefined);
+  const slow = await first.getHostCheck(EMAIL.toUpperCase());
+  const fast = await replacement.getHostCheck(EMAIL);
+  assert.equal(fast.url, BACKEND_URL);
+  assert.equal(fast.token, BACKEND_TOKEN);
+
+  const status = { state: "online", version: "3.4.3", indexState: "ready", indexMb: 12.5 };
+  assert.equal(await replacement.recordHostStatus(fast, { ...status, token: BACKEND_TOKEN, url: BACKEND_URL }), true);
+  assert.equal(await first.recordHostStatus(slow, { state: "unreachable" }), false);
+  const [user] = await first.listUsers();
+  const { checkedAt, ...details } = user.hostStatus;
+  assert.ok(Number.isFinite(Date.parse(checkedAt)));
+  assert.deepEqual(details, status);
+
+  const beforeRotate = await replacement.getHostCheck(EMAIL);
+  await linkUser(first, { backendToken: "synthetic-rotated-host-status-token" });
+  assert.equal(await replacement.recordHostStatus(beforeRotate, status), false);
+  assert.equal((await replacement.listUsers())[0].hostStatus, undefined);
+  const beforeMove = await first.getHostCheck(EMAIL);
+  assert.equal(beforeMove.token, "synthetic-rotated-host-status-token");
+  await linkUser(replacement, { backendUrl: "https://next.example/mcp" });
+  assert.equal(await first.recordHostStatus(beforeMove, status), false);
+  const beforeUnlink = await replacement.getHostCheck(EMAIL);
+  await linkUser(first, { backendUrl: null });
+  assert.equal(await replacement.recordHostStatus(beforeUnlink, status), false);
+  assert.deepEqual(await replacement.listHostChecks(), []);
+});
+
 test("links an enabled account once and keeps an administrator identity separate from archive access", databaseTest, async (t) => {
   const store = await storeFor(t);
   assert.equal(await store.bindIdentity(LOGIN), undefined);

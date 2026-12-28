@@ -2,6 +2,7 @@ import { createCipheriv, createDecipheriv, createHmac, hkdfSync, randomBytes, ra
 import { errors } from "oidc-provider";
 import { ACTIVITY_LIMIT } from "./activity.js";
 import { normalizeEmail } from "./config.js";
+import { sanitizeHostStatus } from "./host-status.js";
 
 const NONCE_BYTES = 12;
 const TAG_BYTES = 16;
@@ -84,6 +85,11 @@ export async function openStore(pool, stateKey) {
           CHECK ((issuer IS NULL) = (subject IS NULL)),
           CHECK ((backend_url IS NULL) = (backend_secret IS NULL))
         );
+        ALTER TABLE relay_users
+          ADD COLUMN IF NOT EXISTS host_status jsonb,
+          ADD COLUMN IF NOT EXISTS host_status_route bytea,
+          ADD COLUMN IF NOT EXISTS host_status_attempt bigint;
+        CREATE SEQUENCE IF NOT EXISTS relay_host_check_attempt_seq;
         CREATE TABLE IF NOT EXISTS relay_oauth_records (
           model text NOT NULL,
           id text NOT NULL,
@@ -144,12 +150,46 @@ export async function openStore(pool, stateKey) {
 
   async function listUsers() {
     const { rows } = await pool.query(`
-      SELECT email, enabled, backend_url, backend_secret IS NOT NULL AS has_backend_token
+      SELECT email, enabled, backend_url, backend_secret IS NOT NULL AS has_backend_token,
+        CASE WHEN host_status_route = sha256(backend_secret) THEN host_status END AS host_status
       FROM relay_users ORDER BY email
     `);
-    return rows.map(({ email, enabled, backend_url, has_backend_token }) => ({
+    return rows.map(({ email, enabled, backend_url, has_backend_token, host_status }) => ({
       email, enabled, backendUrl: backend_url, hasBackendToken: has_backend_token,
+      ...(host_status ? { hostStatus: host_status } : {}),
     }));
+  }
+
+  async function listHostChecks() {
+    const { rows } = await pool.query(`
+      SELECT email FROM relay_users WHERE backend_url IS NOT NULL ORDER BY email
+    `);
+    return rows.map(({ email }) => email);
+  }
+
+  async function getHostCheck(email) {
+    const { rows: [row] } = await pool.query(`
+      SELECT id, backend_url, backend_secret, sha256(backend_secret) AS route,
+        nextval('relay_host_check_attempt_seq') AS attempt
+      FROM relay_users WHERE email = $1 AND backend_url IS NOT NULL
+    `, [normalizeEmail(email)]);
+    if (!row) return undefined;
+    return {
+      id: row.id, url: row.backend_url, route: row.route, attempt: row.attempt,
+      token: unseal(row.backend_secret, ["backend", row.id, row.backend_url]),
+    };
+  }
+
+  async function recordHostStatus({ id, url, route, attempt }, status) {
+    // The ciphertext changes when a route moves or credentials rotate. Only a newer check may replace it.
+    const { rowCount } = await pool.query(`
+      UPDATE relay_users SET
+        host_status = $1::jsonb || jsonb_build_object('checkedAt', clock_timestamp()),
+        host_status_route = $2, host_status_attempt = $3
+      WHERE id = $4 AND backend_url = $5 AND sha256(backend_secret) = $2
+        AND (host_status_attempt IS NULL OR host_status_attempt < $3)
+    `, [sanitizeHostStatus(status), route, attempt, id, url]);
+    return rowCount === 1;
   }
 
   async function ensureUser(client, email) {
@@ -341,7 +381,8 @@ export async function openStore(pool, stateKey) {
   }
 
   return {
-    listUsers, saveUser, bindIdentity, findUser, findBackend, adapter, putTransient,
+    listUsers, listHostChecks, getHostCheck, recordHostStatus,
+    saveUser, bindIdentity, findUser, findBackend, adapter, putTransient,
     async appendActivity({ time, event, result, warning, status, durationMs, accountId }) {
       // Reusing slots bounds the table across allocations. A delayed write can't replace a newer one.
       await pool.query(`

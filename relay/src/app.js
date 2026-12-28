@@ -38,7 +38,7 @@ function redirect(res, location) {
   respond(res, 303, "", { location });
 }
 
-export function createRelay({ config, store, duo, log = () => {} }) {
+export function createRelay({ config, store, duo, checkHost, log = () => {} }) {
   const origin = config.publicUrl.origin;
   const resource = `${origin}/mcp`;
   const webuiOrigin = new URL(config.webui.redirectUri).origin;
@@ -145,7 +145,7 @@ export function createRelay({ config, store, duo, log = () => {} }) {
       return;
     }
     if (path === "/admin") {
-      await adminPage(req, res, { store, csrfToken: session.csrf, validateBackendUrl: config.validateBackendUrl });
+      await adminPage(req, res, { store, csrfToken: session.csrf, validateBackendUrl: config.validateBackendUrl, checkHost });
       return;
     }
     if (req.method !== "POST") {

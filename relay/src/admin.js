@@ -22,6 +22,15 @@ const warningLabels = {
   backend_http: 'Plain HTTP',
   backend_untrusted_certificate: 'Untrusted certificate',
 };
+const hostLabels = {
+  online: 'Online',
+  unreachable: 'Unreachable',
+  unauthorized: 'Auth failed',
+  error: 'Status error',
+};
+const hostCheckTime = new Intl.DateTimeFormat('en-US', {
+  month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit', hourCycle: 'h23', timeZone: 'UTC', timeZoneName: 'short',
+});
 const style = `
   :root {
     color-scheme: light dark;
@@ -88,7 +97,7 @@ const style = `
   .empty { padding: 1rem; color: var(--muted); font-size: .875rem; }
   summary {
     display: grid;
-    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) .625rem;
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1.15fr) minmax(0, .85fr) .625rem;
     gap: .75rem;
     align-items: center;
     min-height: 2.875rem;
@@ -112,6 +121,10 @@ const style = `
   summary > :first-child { font-weight: 550; }
   summary > :nth-child(2), small { color: var(--muted); }
   summary small { display: block; font-weight: 400; }
+  .host-status { font-size: .8125rem; }
+  .host-status[data-state='online'] { font-weight: 600; }
+  .host-status[data-state='unreachable'], .host-status[data-state='unauthorized'], .host-status[data-state='error'] { color: var(--error); }
+  .host-detail { padding: .625rem 1rem; border-top: 1px solid var(--line); color: var(--muted); font-size: .8125rem; }
   .add-form, .edit-form { padding: 1rem; }
   .field + .field { margin-top: .875rem; }
   .field label { display: block; margin-bottom: .25rem; font-size: .8125rem; font-weight: 600; }
@@ -158,7 +171,7 @@ const style = `
   .activity .error { color: var(--error); }
   [role=alert], [role=status] { margin-bottom: 1rem; padding: .625rem .75rem; border-inline-start: 2px solid; background: var(--surface); font-size: .875rem; }
   [role=alert] { color: var(--error); }
-  @media (max-width: 48rem) {
+  @media (max-width: 52rem) {
     header, main { padding-inline: .875rem; }
     .layout { grid-template-columns: minmax(0, 1fr); }
     .activity th:first-child, .activity th:nth-child(2) { width: auto; }
@@ -166,7 +179,8 @@ const style = `
   @media (max-width: 30rem) {
     summary { grid-template-columns: minmax(0, 1fr) .625rem; gap: .1875rem .75rem; }
     summary > :nth-child(2) { grid-column: 1; font-size: .8125rem; }
-    summary::after { grid-column: 2; grid-row: 1 / span 2; }
+    summary > :nth-child(3) { grid-column: 1; }
+    summary::after { grid-column: 2; grid-row: 1 / span 3; }
     .activity { table-layout: fixed; }
     .activity th, .activity td { padding-inline: .5rem; }
     .activity th:first-child { width: 5.5rem; }
@@ -229,10 +243,29 @@ function userForm(csrf, user, id = 'new') {
   </form>`;
 }
 
+function hostSummary({ backendUrl, hostStatus }) {
+  if (!backendUrl) return '<span></span>';
+  if (!hostStatus) return '<span class="host-status">Not checked</span>';
+  const { state, checkedAt } = hostStatus;
+  const timestamp = new Date(checkedAt);
+  return `<span class="host-status" data-state="${escapeHtml(state)}">${hostLabels[state] ?? 'Status error'}
+    <small><time datetime="${timestamp.toISOString()}">${hostCheckTime.format(timestamp)}</time></small>
+  </span>`;
+}
+
+function hostDetail(status) {
+  if (!status || status.state !== 'online') return '';
+  const { version, indexState, indexMb } = status;
+  const index = [indexState, indexMb != null && `${indexMb} MB`].filter(Boolean).join(' · ');
+  const items = [version && `Version ${version}`, index && `Search index ${index}`].filter(Boolean);
+  return items.length ? `<p class="host-detail">${escapeHtml(items.join(' · '))}</p>` : '';
+}
+
 function renderUsers(res, csrf, users, { status, notice, saved, close } = {}) {
   const list = users.length
     ? `<ul class="users">${users.map((user, index) => `<li><details>
-        <summary><span>${escapeHtml(user.email)}${user.enabled ? '' : '<small>Access disabled</small>'}</span><span>${user.backendUrl ? escapeHtml(user.backendUrl) : 'No backend'}</span></summary>
+        <summary><span>${escapeHtml(user.email)}${user.enabled ? '' : '<small>Access disabled</small>'}</span><span>${user.backendUrl ? escapeHtml(user.backendUrl) : 'No backend'}</span>${hostSummary(user)}</summary>
+        ${hostDetail(user.hostStatus)}
         ${userForm(csrf, user, `user-${index}`)}
       </details></li>`).join('')}</ul>`
     : '<p class="empty">No users added.</p>';
@@ -361,7 +394,7 @@ export async function verifyAdminForm(req, csrfToken) {
   }
 }
 
-async function saveUser(form, { store, validateBackendUrl }) {
+async function saveUser(form, { store, validateBackendUrl, checkHost }) {
   const action = form.get('action');
   const email = normalizeEmail(form.get('email'));
   const url = (form.get('backendUrl') ?? '').trim();
@@ -393,6 +426,7 @@ async function saveUser(form, { store, validateBackendUrl }) {
     throw new FormError(400, 'Enter a bearer token when linking or moving a backend.');
   }
   await store.saveUser({ email, enabled: form.get('enabled') === '1', backendUrl, backendToken });
+  if (backendUrl) checkHost?.(email);
 }
 
 export async function adminPage(req, res, options) {

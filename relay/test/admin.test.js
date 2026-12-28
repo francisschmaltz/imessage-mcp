@@ -11,6 +11,7 @@ const backendUrl = 'https://mac.example.net/mcp';
 
 async function fixture(t, users = []) {
   const saved = [];
+  const checked = [];
   const store = {
     listUsers: () => users.map(({ backendToken, ...user }) => ({ ...user, hasBackendToken: Boolean(backendToken) })),
     saveUser(user) {
@@ -31,6 +32,7 @@ async function fixture(t, users = []) {
       await adminPage(req, res, {
         store,
         csrfToken: csrf,
+        checkHost: email => checked.push(email),
         validateBackendUrl(value) {
           const url = new URL(value);
           if (url.protocol !== 'https:' || url.username || url.password) throw new Error(`Invalid URL: ${value}`);
@@ -49,12 +51,15 @@ async function fixture(t, users = []) {
     redirect: 'manual',
     body: new URLSearchParams({ action: 'add', email: 'new@example.net', csrf, enabled: '1', ...fields }),
   });
-  return { endpoint, saved, submit, users };
+  return { endpoint, saved, submit, users, checked };
 }
 
 test('admin page lists users, escapes values, and keeps stored tokens out of HTML', async (t) => {
   const { endpoint } = await fixture(t, [
-    { email: 'a&b@example.net', enabled: true, backendUrl: 'https://mac.example.net/"archive', backendToken },
+    {
+      email: 'a&b@example.net', enabled: true, backendUrl: 'https://mac.example.net/"archive', backendToken,
+      hostStatus: { state: 'online', checkedAt: '2026-12-28T22:30:00.000Z', version: '3.4.2', indexState: 'ready', indexMb: 12.5 },
+    },
     { email: 'unassigned@example.net', enabled: true, backendUrl: null },
   ]);
   const response = await fetch(endpoint);
@@ -68,6 +73,9 @@ test('admin page lists users, escapes values, and keeps stored tokens out of HTM
   assert.match(html, /a&amp;b@example\.net/);
   assert.match(html, /https:\/\/mac\.example\.net\/&quot;archive/);
   assert.match(html, /unassigned@example\.net<\/span><span>No backend/);
+  assert.match(html, /data-state="online">Online/);
+  assert.match(html, /datetime="2026-12-28T22:30:00\.000Z"/);
+  assert.match(html, /Version 3\.4\.2 · Search index ready · 12\.5 MB/);
   const urls = [...html.matchAll(/<input type="url"[^>]*\bvalue="([^"]*)"/g)].map((input) => input[1]);
   assert.deepEqual(urls, ['https://mac.example.net/&quot;archive', '', '']);
   assert.match(html, /Clear the URL and leave the token field blank to remove this assignment\./);
@@ -78,7 +86,7 @@ test('admin page lists users, escapes values, and keeps stored tokens out of HTM
 });
 
 test('admin adds an unassigned user and can link, edit, rotate, move, or remove their backend', async (t) => {
-  const { saved, submit, users } = await fixture(t);
+  const { saved, submit, users, checked } = await fixture(t);
   const invitation = await submit({ email: '  User@Example.NET  ' });
   assert.equal(invitation.status, 303);
   assert.equal(invitation.headers.get('location'), '/admin?saved=1');
@@ -112,6 +120,7 @@ test('admin adds an unassigned user and can link, edit, rotate, move, or remove 
   assert.equal(unlinked.status, 303);
   assert.equal(users[0].backendUrl, null);
   assert.equal(users[0].backendToken, undefined);
+  assert.deepEqual(checked, Array(4).fill('user@example.net'));
 });
 
 test('admin rejects invalid input without exposing submitted URL or token', async (t) => {

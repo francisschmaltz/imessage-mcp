@@ -81,7 +81,7 @@ function readRequest(req) {
   });
 }
 
-function requestBackend(url, headers, body, signal, warn) {
+export function requestBackend(url, headers, body, signal, warn = () => {}) {
   const target = new URL(url);
   const secure = target.protocol === "https:";
   const send = secure ? requestHttps : requestHttp;

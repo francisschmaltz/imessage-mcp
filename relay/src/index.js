@@ -3,6 +3,7 @@ import { createActivityLogger } from "./activity.js";
 import { createRelay, DUO_CALLBACK } from "./app.js";
 import { loadConfig } from "./config.js";
 import { createDuo } from "./duo.js";
+import { createHostMonitor } from "./host-monitor.js";
 import { openStore } from "./store.js";
 
 const log = entry => console.log(JSON.stringify({ time: new Date().toISOString(), ...entry }));
@@ -28,11 +29,13 @@ async function main() {
   pool.on("error", () => log({ event: "storage", result: "connection_lost" }));
   let store;
   let activity;
+  let hostMonitor;
   let server;
   try {
     store = await openStore(pool, config.stateKey);
     activity = createActivityLogger({ store, log });
-    server = createRelay({ config, store, duo, log: activity.log });
+    hostMonitor = createHostMonitor({ store, validateBackendUrl: config.validateBackendUrl, log });
+    server = createRelay({ config, store, duo, log: activity.log, checkHost: hostMonitor.checkHost });
   } catch (error) {
     await pool.end();
     throw error;
@@ -45,7 +48,8 @@ async function main() {
   prune.unref();
   function closeStore() {
     clearInterval(prune);
-    activity.drain().then(() => store.close()).catch(() => log({ event: "storage", result: "close_failed" }));
+    Promise.all([hostMonitor.stop(), activity.drain()])
+      .then(() => store.close()).catch(() => log({ event: "storage", result: "close_failed" }));
   }
   server.once("error", () => {
     log({ event: "startup", result: "listener_failed" });
@@ -55,7 +59,10 @@ async function main() {
   for (const signal of ["SIGTERM", "SIGINT"]) {
     process.once(signal, () => server.close(closeStore));
   }
-  server.listen(config.port, config.host, () => log({ event: "startup", result: "ready" }));
+  server.listen(config.port, config.host, () => {
+    log({ event: "startup", result: "ready" });
+    hostMonitor.start();
+  });
 }
 
 main().catch(() => {
