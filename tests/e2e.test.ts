@@ -23,7 +23,7 @@ import { Client, StreamableHTTPClientTransport, type ClientOptions } from "@mode
 import { SKILLS_EXTENSION_ID, SkillsClient } from "@modelcontextprotocol/client/ext/skills";
 import { StdioClientTransport } from "@modelcontextprotocol/client/stdio";
 import Database from "../src/sqlite.js";
-import { appleNanoseconds, createFixture, createUnreadFixture, type Fixture } from "./fixture.js";
+import { appleNanoseconds, createFixture, createUnreadFixture, foundationUnsentSummary, type Fixture } from "./fixture.js";
 import { callToolWithContract } from "./wire-tool-contract.js";
 
 // ---------------------------------------------------------------------------
@@ -639,6 +639,71 @@ describe("semantic search over MCP", () => {
     expect(scoped.results).toHaveLength(1);
     expect(scoped.results[0].matched_messages.map(({ message_id }) => message_id)).toEqual([30, 32]);
     expect(scoped.results[0].context).toEqual([expect.objectContaining({ message_id: 31, attachments: [expect.objectContaining({ attachment_id: 1 })] })]);
+  });
+
+  it("drops a newly unsent message and marks failed sends in semantic evidence", async () => {
+    const fixture = trackFixture(createFixture());
+    const writer = new Database(fixture.databasePath);
+    try {
+      const insert = writer.prepare(`INSERT INTO message(ROWID,guid,text,handle_id,date,is_from_me,service)
+        VALUES (?,?,?,NULL,?,1,'iMessage')`);
+      const joinMessage = writer.prepare("INSERT INTO chat_message_join(chat_id,message_id,message_date) VALUES (1,?,?)");
+      for (const [id, time, text] of [
+        [30, "2026-04-08T12:01:00Z", "The umbrella is in the trunk."],
+        [31, "2026-04-08T12:02:00Z", "I found another umbrella under the seat."],
+      ] as const) {
+        const date = appleNanoseconds(time);
+        insert.run(id, `wire-send-${id}`, text, date);
+        joinMessage.run(id, date);
+      }
+
+      const client = await connectStdio(
+        ["--database", fixture.databasePath, "--contacts", "none"],
+        {},
+        undefined,
+        ["--import", semanticPreload],
+      );
+      const dates = { date_from: "2026-04-08", date_to: "2026-04-08", timezone: "UTC" };
+      type Evidence = { message_id: number; send_failed?: boolean };
+      const semantic = async () => structuredData(await callToolWithContract(client, {
+        name: "search_messages_semantic",
+        arguments: { query: "How did we stay dry in the downpour?", chat_id: 1, ...dates },
+      })) as {
+        index_status: { state: string };
+        results: Array<{ matched_messages: Evidence[]; context: Evidence[] }>;
+      };
+      const keywordIds = async () => {
+        const data = structuredData(await callToolWithContract(client, {
+          name: "search_messages",
+          arguments: { query: "umbrella", mode: "substring", ...dates },
+        })) as { results: Evidence[] };
+        return data.results.map(({ message_id }) => message_id).sort((a, b) => a - b);
+      };
+
+      expect(await keywordIds()).toEqual([30, 31]);
+      await expect.poll(async () => {
+        const result = await semantic();
+        return {
+          state: result.index_status.state,
+          ids: result.results.flatMap((hit) => hit.matched_messages.map(({ message_id }) => message_id)),
+        };
+      }, { timeout: 5_000 }).toEqual({ state: "ready", ids: [30, 31] });
+
+      // The summary can mark a message unsent even when there is no retraction
+      // timestamp. Leave its old text in place to exercise search filtering.
+      writer.prepare("UPDATE message SET date_edited = ?, message_summary_info = ? WHERE ROWID = 30")
+        .run(appleNanoseconds("2026-04-08T12:03:00Z"), foundationUnsentSummary(1, [0]));
+      writer.exec("UPDATE message SET error = 4, is_read = 1 WHERE ROWID = 31");
+
+      expect(await keywordIds()).toEqual([31]);
+      const result = await semantic();
+      expect(result.results.flatMap((hit) => hit.matched_messages)).toEqual([
+        expect.objectContaining({ message_id: 31, send_failed: true }),
+      ]);
+      expect(result.results.flatMap((hit) => hit.context.map(({ message_id }) => message_id))).not.toContain(30);
+    } finally {
+      writer.close();
+    }
   });
 
   it("grounds a named subject across duplicate cards and keeps explicit sender filters", async () => {

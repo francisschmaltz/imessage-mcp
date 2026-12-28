@@ -20,6 +20,8 @@ this file follows [keep a changelog](https://keepachangelog.com/en/1.1.0/), and 
 
 ### fixed
 
+- Report failed sends in conversation receipts, sync, previews, and semantic search. Failed sends do not count as replies or contribute to response times.
+- Recognize messages unsent through edit metadata. They appear as retractions in conversation history and sync and stay out of search results, previews, and reply counts. Search indexes rebuild once and older sync cursors must restart.
 - Recover automatically when Messages makes a compatible database schema change. Restart any pagination started before the change.
 - Keep exact keyword evidence when overlapping semantic search windows reach the match limit.
 - Retry once if a concurrent Messages write interrupts opening a read snapshot.

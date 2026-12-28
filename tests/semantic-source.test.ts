@@ -5,7 +5,7 @@ import { DatabaseContext } from "../src/database.js";
 import { MessageTextDecoder } from "../src/decoder.js";
 import { MemorySearchIndex, type SemanticSourceGeneration } from "../src/search-index.js";
 import Database from "../src/sqlite.js";
-import { appleNanoseconds, createFixture, type Fixture } from "./fixture.js";
+import { appleNanoseconds, createFixture, foundationUnsentSummary, type Fixture } from "./fixture.js";
 
 const cursorFor = ({ databaseId, logId, latestSeq, latestToken }: SemanticSourceGeneration) => ({
   databaseId, logId, seq: latestSeq, token: latestToken,
@@ -54,13 +54,14 @@ describe("semantic source snapshots", () => {
   });
 
   it("advances on text, timestamp, membership and eligibility changes only", async () => {
+    const newDate = appleNanoseconds("2026-03-10T08:15:00Z");
+    writer.prepare("UPDATE message SET date_edited = ? WHERE ROWID = 2").run(newDate);
     const start = cursorFor(await index.semanticGeneration());
     writer.exec("UPDATE message SET is_read = 1 WHERE ROWID = 1; DELETE FROM message WHERE ROWID = 13");
     expect(await index.semanticChanges(start, 2)).toMatchObject({ seq: start.seq, token: start.token, changedMessageIds: [] });
 
-    const newDate = appleNanoseconds("2026-03-10T08:15:00Z");
     writer.prepare("UPDATE message SET text = 'replacement text' WHERE ROWID = 1").run();
-    writer.prepare("UPDATE message SET date_retracted = ? WHERE ROWID = 2").run(newDate);
+    writer.prepare("UPDATE message SET message_summary_info = ? WHERE ROWID = 2").run(foundationUnsentSummary(1, [0]));
     writer.exec("DELETE FROM chat_message_join WHERE message_id = 3; DELETE FROM message WHERE ROWID = 3");
     writer.exec("UPDATE chat_message_join SET chat_id = 4 WHERE message_id = 10");
     writer.prepare("UPDATE message SET date = ? WHERE ROWID = 20").run(newDate);

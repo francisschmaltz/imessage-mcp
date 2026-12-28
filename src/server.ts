@@ -172,6 +172,9 @@ const conversationLabelSchema = z.looseObject({
   handle: z.string().optional(),
 });
 
+const sendFailedSchema = z.boolean().optional()
+  .describe("True when Messages recorded a send error and has no evidence of delivery.");
+
 const listConversationsOutput = resultSchema(z.looseObject({
   conversations: z.array(z.looseObject({
     chat_id: z.number().optional(),
@@ -181,7 +184,8 @@ const listConversationsOutput = resultSchema(z.looseObject({
     service_families: z.array(serviceSchema).optional(),
     message_count: z.number().optional(),
     system_event_count: z.number().optional(),
-    replied: z.boolean().optional(),
+    replied: z.boolean().optional()
+      .describe("Whether you sent at least one message in the date range. Failed sends and unsent messages do not count."),
     first_activity_at: z.string().nullable().optional(),
     last_activity_at: z.string().nullable().optional(),
     latest_message: z.looseObject({
@@ -191,6 +195,7 @@ const listConversationsOutput = resultSchema(z.looseObject({
       sender: partySchema.optional(),
       text: z.string().optional(),
       attachment_count: z.number().optional(),
+      send_failed: sendFailedSchema,
     }).optional(),
   })).optional(),
   conversation_count: z.number().optional()
@@ -234,7 +239,8 @@ const getConversationOutput = resultSchema(z.looseObject({
     receipt: z.looseObject({
       capability: capabilityStateSchema,
       direction: z.enum(["remote", "local"]),
-      state: z.enum(["sent", "delivered", "read"]).optional(),
+      state: z.enum(["sent", "delivered", "read", "failed"]).optional()
+        .describe("A failed send has a recorded error and no evidence of delivery."),
       delivered_at: z.string().nullable().optional(),
       read_at: z.string().nullable().optional(),
     }).optional(),
@@ -286,6 +292,7 @@ const semanticMessageSchema = z.looseObject({
   direction: directionSchema,
   sender: partySchema.optional(),
   text: z.string().optional(),
+  send_failed: sendFailedSchema,
   attachments: z.array(z.looseObject({ attachment_id: idSchema })).optional(),
   reply_to_message_id: idSchema.optional(),
   row_status: rowStatusSchema,

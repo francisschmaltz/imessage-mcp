@@ -75,6 +75,7 @@ function semanticMessage(event: TimelineEvent) {
     sender: event.sender,
     text: event.text === undefined ? undefined : clipText(event.text, 550),
     text_status: event.text_status,
+    ...(event.receipt?.state === "failed" ? { send_failed: true } : {}),
     attachments: event.attachments?.slice(0, 8).map((attachment) => ({
       attachment_id: attachment.attachment_id,
       filename: attachment.filename === null ? null : clipText(attachment.filename, 120),
@@ -525,6 +526,7 @@ export class LocalToolRuntime {
           direction: latest.direction,
           sender: latest.sender,
           ...(latest.text !== undefined ? { text: clipText(latest.text, LATEST_TEXT_CHARS) } : {}),
+          ...(latest.receipt?.state === "failed" ? { send_failed: true } : {}),
           ...(latest.attachments?.length ? { attachment_count: latest.attachments.length } : {}),
         },
       } : conversation);

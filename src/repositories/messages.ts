@@ -12,7 +12,7 @@ import { populatedMessageText } from "../decoder.js";
 import { ImessageMcpError } from "../errors.js";
 import { decodeCursor, encodeCursor, positiveId } from "../references.js";
 import { validateSender } from "../sender.js";
-import { columnSql, hasColumn, serviceFamilyCase, serviceFamilyPredicate, serviceSql } from "../schema-sql.js";
+import { columnSql, failedSendSql, hasColumn, retractedAtSql, serviceFamilyCase, serviceFamilyPredicate, serviceSql } from "../schema-sql.js";
 import type { DateBounds } from "../time.js";
 import {
   appleTimestampBoundary,
@@ -61,7 +61,7 @@ export interface TimelineEvent {
   receipt?: {
     capability: "available" | "unavailable" | "unknown";
     direction: "remote" | "local";
-    state?: "sent" | "delivered" | "read";
+    state?: "sent" | "delivered" | "read" | "failed";
     delivered_at?: string | null;
     read_at?: string | null;
   };
@@ -103,6 +103,7 @@ interface MessageRow extends Record<string, unknown> {
   is_read: number;
   date_delivered: string;
   date_read: string;
+  send_failed: number;
 }
 
 interface ReactionRow {
@@ -358,12 +359,13 @@ function baseSelect(request: DatabaseRequest): string {
     value("group_title"),
     columns.includes("other_handle") ? "oh.id AS other_handle" : "NULL AS other_handle",
     timestamp("date_edited"),
-    timestamp("date_retracted"),
+    `CAST(${retractedAtSql(request, "m")} AS TEXT) AS date_retracted`,
     columns.includes("reply_to_guid") ? "m.reply_to_guid" : columns.includes("thread_originator_guid") ? "m.thread_originator_guid AS reply_to_guid" : "NULL AS reply_to_guid",
     value("is_delivered", "0"),
     value("is_read", "0"),
     timestamp("date_delivered"),
     timestamp("date_read"),
+    `${failedSendSql(request, "m")} AS send_failed`,
     value("associated_message_type", "0"),
   ].join(", ");
 }
@@ -388,12 +390,13 @@ function aggregateSelect(request: DatabaseRequest): string {
     columns.includes("group_title") ? "CASE WHEN m.group_title IS NULL THEN NULL ELSE '' END AS group_title" : "NULL AS group_title",
     "NULL AS other_handle",
     "'0' AS date_edited",
-    `CAST(COALESCE(${expression("date_retracted", "0")}, 0) AS TEXT) AS date_retracted`,
+    `CAST(${retractedAtSql(request, "m")} AS TEXT) AS date_retracted`,
     "NULL AS reply_to_guid",
     "0 AS is_delivered",
     "0 AS is_read",
     "'0' AS date_delivered",
     "'0' AS date_read",
+    "0 AS send_failed",
     "0 AS associated_message_type",
   ].join(", ");
 }
@@ -475,14 +478,18 @@ function rowPredicate(request: DatabaseRequest, eventFilters: TimelineEventType[
   const item = columnSql(request, "message", "m", "item_type", "0");
   const action = columnSql(request, "message", "m", "group_action_type", "-1");
   const systemFlag = columnSql(request, "message", "m", "is_system_message", "0");
-  const retracted = columnSql(request, "message", "m", "date_retracted", "0");
   const groupTitle = columnSql(request, "message", "m", "group_title", "NULL");
   const regular = `(COALESCE(${item}, 0) = 0 AND COALESCE(${associated}, 0) = 0 AND COALESCE(${systemFlag}, 0) <> 1)`;
   const system = `(COALESCE(${item}, 0) <> 0 OR COALESCE(${systemFlag}, 0) = 1)`;
   const requested = eventFilters ?? ["message", "retraction", "participant_joined", "participant_left", "group_renamed", "system_change"];
   const options: string[] = [];
-  if (requested.includes("message")) options.push(`(${regular} AND COALESCE(${retracted}, 0) <= 0)`);
-  if (requested.includes("retraction")) options.push(`(${regular} AND COALESCE(${retracted}, 0) > 0)`);
+  const messages = requested.includes("message");
+  const retractions = requested.includes("retraction");
+  if (messages && retractions) options.push(regular);
+  else if (messages || retractions) {
+    const retracted = retractedAtSql(request, "m");
+    options.push(`(${regular} AND ${retracted} ${retractions ? ">" : "<="} 0)`);
+  }
   if (requested.includes("participant_joined")) options.push(`(${system} AND COALESCE(${item}, 0) = 1 AND COALESCE(${action}, -1) = 0)`);
   if (requested.includes("participant_left")) options.push(`(${system} AND COALESCE(${item}, 0) = 1 AND COALESCE(${action}, -1) = 1)`);
   if (requested.includes("group_renamed")) options.push(`(${system} AND (COALESCE(${item}, 0) = 2 OR ${groupTitle} IS NOT NULL))`);
@@ -630,6 +637,9 @@ function loadRows(input: {
 }
 
 function receiptFor(row: MessageRow, request: DatabaseRequest): TimelineEvent["receipt"] {
+  if (row.send_failed) {
+    return { capability: request.capabilities.receipts, direction: "remote", state: "failed", delivered_at: null, read_at: null };
+  }
   if (request.capabilities.receipts !== "available") {
     return { capability: "unavailable", direction: row.is_from_me ? "remote" : "local" };
   }
@@ -829,7 +839,9 @@ async function materialize(input: {
     const decodedEditTimestamps = editResult?.status === "decoded"
       ? editResult.timestamps.map(appleTimestampToIso).filter((value): value is string => Boolean(value))
       : [];
-    const edit = sqliteIntegerIsPositive(row.date_edited)
+    // Unsending also sets the edit date, which is not an edit of its own.
+    const editedBeforeUnsend = !retracted || (editResult?.status === "decoded" && editResult.count > 0);
+    const edit = sqliteIntegerIsPositive(row.date_edited) && editedBeforeUnsend
       ? editResult?.status === "decoded" && editResult.count > 0
         ? { state: "available" as const, count: editResult.count, timestamps: decodedEditTimestamps }
         : { state: "unknown" as const, count: null, timestamps: fallbackEditTimestamp ? [fallbackEditTimestamp] : [] }
@@ -857,7 +869,8 @@ async function materialize(input: {
       ...(retracted ? { retraction: { state: "retracted" as const, at: appleTimestampToIso(row.date_retracted) } } : {}),
       ...(includeThreadDetails && (edit.timestamps.length > 0 || (edit.count ?? 0) > 0) ? { edit } : {}),
       ...(currentReactions.length ? { reactions: currentReactions } : {}),
-      ...(includeThreadDetails ? { receipt: receiptFor(row, input.request) } : {}),
+      ...(includeThreadDetails || (input.details === "replies" && row.send_failed === 1)
+        ? { receipt: receiptFor(row, input.request) } : {}),
       ...(!retracted && attachments.get(row.rowid)?.length ? { attachments: attachments.get(row.rowid) } : {}),
       ...(row.reply_to_guid && replyRowid
         ? { reply_to_message_id: replyRowid }
