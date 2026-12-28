@@ -58,7 +58,12 @@ test('admin page lists users, escapes values, and keeps stored tokens out of HTM
   const { endpoint } = await fixture(t, [
     {
       email: 'a&b@example.net', enabled: true, backendUrl: 'https://mac.example.net/"archive', backendToken,
-      hostStatus: { state: 'online', checkedAt: '2026-12-28T22:30:00.000Z', version: '3.4.2', indexState: 'ready', indexMb: 12.5 },
+      hostStatus: {
+        state: 'online', checkedAt: '2026-12-28T22:30:00.000Z', version: '3.4.2', updateState: 'available', latestVersion: '3.5.0',
+        indexState: 'building', indexProgress: 0.5, indexedMessages: 12_345, totalMessages: 25_000,
+        indexMb: 12.5, indexLimitMb: 512, indexCacheState: 'restored', semanticState: 'ready',
+        semanticIndexMb: 63.7, semanticWindows: 8_910, semanticPartial: true, contactsState: 'available',
+      },
     },
     { email: 'unassigned@example.net', enabled: true, backendUrl: null },
   ]);
@@ -75,7 +80,11 @@ test('admin page lists users, escapes values, and keeps stored tokens out of HTM
   assert.match(html, /unassigned@example\.net<\/span><span>No backend/);
   assert.match(html, /data-state="online">Online/);
   assert.match(html, /datetime="2026-12-28T22:30:00\.000Z"/);
-  assert.match(html, /Version 3\.4\.2 · Search index ready · 12\.5 MB/);
+  assert.match(html, /MCP version<\/dt><dd>3\.4\.2 · Update available: 3\.5\.0/);
+  assert.match(html, /Keyword index<\/dt><dd>Building · 50% built · 12,345 indexed · 25,000 in archive/);
+  assert.match(html, /Keyword index RAM<\/dt><dd>12\.5 MB used · 512 MB limit/);
+  assert.match(html, /Semantic index<\/dt><dd>Ready · 8,910 windows · 63\.7 MB · Partial coverage/);
+  assert.match(html, /Contacts<\/dt><dd>Readable/);
   const urls = [...html.matchAll(/<input type="url"[^>]*\bvalue="([^"]*)"/g)].map((input) => input[1]);
   assert.deepEqual(urls, ['https://mac.example.net/&quot;archive', '', '']);
   assert.match(html, /Clear the URL and leave the token field blank to remove this assignment\./);

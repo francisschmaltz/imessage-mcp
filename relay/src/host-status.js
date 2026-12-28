@@ -8,22 +8,58 @@ const REQUEST_BODY = Buffer.from(JSON.stringify({
   jsonrpc: "2.0",
   id: REQUEST_ID,
   method: "tools/call",
-  params: { name: "server_status", arguments: { privacy_mode: "aggregate" } },
+  params: { name: "server_status", arguments: {} },
 }));
 const states = new Set(["online", "unreachable", "unauthorized", "error"]);
 const indexStates = new Set(["cold", "ready", "partial", "building", "failed"]);
+const indexCacheStates = new Set(["disabled", "unavailable", "pending", "written", "restored", "write_failed"]);
+const semanticStates = new Set(["building", "ready", "unavailable"]);
+const contactsStates = new Set(["available", "unavailable"]);
+const updateStates = new Set(["current", "available", "unknown", "disabled"]);
+const problems = new Set(["DATABASE_UNAVAILABLE", "UNSUPPORTED_SCHEMA", "QUERY_BUDGET_EXCEEDED"]);
 const versionPattern = /^\d{1,6}\.\d{1,6}\.\d{1,6}(?:-(?:alpha|beta|rc|canary)(?:[.-]?\d{1,6})?)?$/;
 const MAX_INDEX_MB = 1_000_000_000;
 
+function safeVersion(value) {
+  return typeof value === "string" && value.length <= 32 && versionPattern.test(value) ? value : undefined;
+}
+
+function safeCount(value) {
+  return Number.isSafeInteger(value) && value >= 0 ? value : undefined;
+}
+
+function boundedNumber(value, max) {
+  return Number.isFinite(value) && value >= 0 && value <= max ? value : undefined;
+}
+
+function safeMegabytes(value) {
+  const valid = boundedNumber(value, MAX_INDEX_MB);
+  return valid === undefined ? undefined : Math.round(valid * 10) / 10;
+}
+
 export function sanitizeHostStatus(status) {
-  const { state, version, indexState, indexMb } = status ?? {};
-  if (state !== "online") return { state: states.has(state) ? state : "error" };
-  return {
+  const state = states.has(status?.state) ? status.state : "error";
+  if (state === "error" && problems.has(status?.problem)) return { state, problem: status.problem };
+  if (state !== "online") return { state };
+  const details = {
     state,
-    ...(typeof version === "string" && version.length <= 32 && versionPattern.test(version) ? { version } : {}),
-    ...(indexStates.has(indexState) ? { indexState } : {}),
-    ...(Number.isFinite(indexMb) && indexMb >= 0 && indexMb <= MAX_INDEX_MB ? { indexMb } : {}),
+    version: safeVersion(status.version),
+    indexState: indexStates.has(status.indexState) ? status.indexState : undefined,
+    indexCacheState: indexCacheStates.has(status.indexCacheState) ? status.indexCacheState : undefined,
+    indexMb: safeMegabytes(status.indexMb),
+    indexLimitMb: safeMegabytes(status.indexLimitMb),
+    indexProgress: boundedNumber(status.indexProgress, 1),
+    indexedMessages: safeCount(status.indexedMessages),
+    totalMessages: safeCount(status.totalMessages),
+    semanticState: semanticStates.has(status.semanticState) ? status.semanticState : undefined,
+    semanticIndexMb: safeMegabytes(status.semanticIndexMb),
+    semanticWindows: safeCount(status.semanticWindows),
+    semanticPartial: typeof status.semanticPartial === "boolean" ? status.semanticPartial : undefined,
+    contactsState: contactsStates.has(status.contactsState) ? status.contactsState : undefined,
+    updateState: updateStates.has(status.updateState) ? status.updateState : undefined,
+    latestVersion: safeVersion(status.latestVersion),
   };
+  return Object.fromEntries(Object.entries(details).filter(([, value]) => value !== undefined));
 }
 
 function parseJson(raw) {
@@ -58,18 +94,40 @@ async function readReply(response) {
   return undefined;
 }
 
+function megabytes(reported, bytes) {
+  return safeMegabytes(reported) ?? (safeCount(bytes) === undefined ? undefined : bytes / 1_000_000);
+}
+
 function statusFromReply(reply) {
-  if (reply?.jsonrpc !== "2.0" || reply.id !== REQUEST_ID || reply.error || reply.result?.isError) {
+  if (reply?.jsonrpc !== "2.0" || reply.id !== REQUEST_ID || reply.error) {
     return { state: "error" };
   }
   const result = reply.result;
   const firstText = Array.isArray(result?.content) && result.content.find(part => part?.type === "text")?.text;
-  const data = (result?.structuredContent ?? (typeof firstText === "string" ? parseJson(firstText) : undefined))?.data;
+  const envelope = result?.structuredContent ?? (typeof firstText === "string" ? parseJson(firstText) : undefined);
+  if (result?.isError || envelope?.error) {
+    return sanitizeHostStatus({ state: "error", problem: envelope?.error?.reason });
+  }
+  const data = envelope?.data;
   const index = data?.index_state;
-  const bytes = index?.memory_used_bytes;
-  const indexMb = index?.memory_used_mb ?? (Number.isSafeInteger(bytes) ? Math.round(bytes / 100_000) / 10 : undefined);
+  const semantic = data?.semantic_index;
   const status = sanitizeHostStatus({
-    state: "online", version: data?.package_version, indexState: index?.state, indexMb,
+    state: "online",
+    version: data?.package_version,
+    indexState: index?.state,
+    indexCacheState: index?.cache_state?.state,
+    indexMb: megabytes(index?.memory_used_mb, index?.memory_used_bytes),
+    indexLimitMb: megabytes(index?.memory_limit_mb, index?.memory_limit_bytes),
+    indexProgress: index?.progress,
+    indexedMessages: index?.indexed_messages,
+    totalMessages: data?.conversation_membership?.total_messages,
+    semanticState: semantic?.state,
+    semanticIndexMb: megabytes(semantic?.index_mb, semantic?.index_bytes),
+    semanticWindows: semantic?.windows,
+    semanticPartial: semantic?.partial_coverage,
+    contactsState: data?.contacts?.state,
+    updateState: data?.update?.status,
+    latestVersion: data?.update?.latest_version,
   });
   return status.version || status.indexState ? status : { state: "error" };
 }

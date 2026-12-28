@@ -28,9 +28,21 @@ const hostLabels = {
   unauthorized: 'Auth failed',
   error: 'Status error',
 };
+const hostProblemLabels = {
+  DATABASE_UNAVAILABLE: 'Messages database unavailable',
+  UNSUPPORTED_SCHEMA: 'Unsupported Messages database schema',
+  QUERY_BUDGET_EXCEEDED: 'Status check exceeded the Mac’s query budget',
+};
+const indexLabels = {
+  cold: 'Not built', ready: 'Ready', partial: 'Partial', building: 'Building', failed: 'Failed', unavailable: 'Unavailable',
+};
+const cacheLabels = {
+  disabled: 'Disabled', unavailable: 'Unavailable', pending: 'Pending', written: 'Saved', restored: 'Restored', write_failed: 'Save failed',
+};
 const hostCheckTime = new Intl.DateTimeFormat('en-US', {
   month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit', hourCycle: 'h23', timeZone: 'UTC', timeZoneName: 'short',
 });
+const hostNumber = new Intl.NumberFormat('en-US', { maximumFractionDigits: 1 });
 const style = `
   :root {
     color-scheme: light dark;
@@ -124,7 +136,11 @@ const style = `
   .host-status { font-size: .8125rem; }
   .host-status[data-state='online'] { font-weight: 600; }
   .host-status[data-state='unreachable'], .host-status[data-state='unauthorized'], .host-status[data-state='error'] { color: var(--error); }
-  .host-detail { padding: .625rem 1rem; border-top: 1px solid var(--line); color: var(--muted); font-size: .8125rem; }
+  .host-detail { margin: 0; padding: .75rem 1rem; border-top: 1px solid var(--line); font-size: .8125rem; }
+  dl.host-detail { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: .375rem 1rem; }
+  .host-detail dt { color: var(--muted); }
+  .host-detail dd { margin: 0; font-variant-numeric: tabular-nums; }
+  .host-problem { color: var(--error); }
   .add-form, .edit-form { padding: 1rem; }
   .field + .field { margin-top: .875rem; }
   .field label { display: block; margin-bottom: .25rem; font-size: .8125rem; font-weight: 600; }
@@ -254,11 +270,44 @@ function hostSummary({ backendUrl, hostStatus }) {
 }
 
 function hostDetail(status) {
-  if (!status || status.state !== 'online') return '';
-  const { version, indexState, indexMb } = status;
-  const index = [indexState, indexMb != null && `${indexMb} MB`].filter(Boolean).join(' · ');
-  const items = [version && `Version ${version}`, index && `Search index ${index}`].filter(Boolean);
-  return items.length ? `<p class="host-detail">${escapeHtml(items.join(' · '))}</p>` : '';
+  if (!status) return '';
+  if (status.state !== 'online') {
+    const problem = hostProblemLabels[status.problem];
+    return problem ? `<p class="host-detail host-problem">${escapeHtml(problem)}</p>` : '';
+  }
+  const {
+    version, updateState, latestVersion, indexState, indexProgress, indexedMessages, totalMessages,
+    indexMb, indexLimitMb, indexCacheState, semanticState, semanticIndexMb, semanticWindows, semanticPartial,
+    contactsState,
+  } = status;
+  const number = value => hostNumber.format(value);
+  const parts = values => values.filter(Boolean).join(' · ');
+  const versionText = parts([version, updateState === 'available' && `Update available${latestVersion ? `: ${latestVersion}` : ''}`]);
+  const keyword = parts([
+    indexLabels[indexState],
+    indexProgress != null && `${Math.round(indexProgress * 100)}% built`,
+    indexedMessages != null && `${number(indexedMessages)} indexed`,
+    totalMessages != null && `${number(totalMessages)} in archive`,
+  ]);
+  const ram = parts([
+    indexMb != null && `${number(indexMb)} MB used`,
+    indexLimitMb != null && `${number(indexLimitMb)} MB limit`,
+  ]);
+  const semantic = parts([
+    indexLabels[semanticState],
+    semanticWindows != null && `${number(semanticWindows)} windows`,
+    semanticIndexMb != null && `${number(semanticIndexMb)} MB`,
+    semanticPartial && 'Partial coverage',
+  ]);
+  const rows = [
+    ['MCP version', versionText],
+    ['Keyword index', keyword],
+    ['Keyword index RAM', ram],
+    ['Index cache', cacheLabels[indexCacheState]],
+    ['Semantic index', semantic || 'Not reported'],
+    ['Contacts', contactsState === 'available' ? 'Readable' : indexLabels[contactsState]],
+  ].filter(([, value]) => value);
+  return `<dl class="host-detail">${rows.map(([label, value]) => `<dt>${label}</dt><dd>${escapeHtml(value)}</dd>`).join('')}</dl>`;
 }
 
 function renderUsers(res, csrf, users, { status, notice, saved, close } = {}) {

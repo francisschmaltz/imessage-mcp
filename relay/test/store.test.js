@@ -116,13 +116,27 @@ test("shares host status across stores and discards stale checks", databaseTest,
   assert.equal(fast.url, BACKEND_URL);
   assert.equal(fast.token, BACKEND_TOKEN);
 
-  const status = { state: "online", version: "3.4.3", indexState: "ready", indexMb: 12.5 };
-  assert.equal(await replacement.recordHostStatus(fast, { ...status, token: BACKEND_TOKEN, url: BACKEND_URL }), true);
+  const status = {
+    state: "online", version: "3.4.3", indexState: "building", indexMb: 12.5, indexLimitMb: 512,
+    indexedMessages: 100, totalMessages: 200, indexProgress: 0.5, indexCacheState: "restored",
+    semanticState: "ready", semanticIndexMb: 3, semanticWindows: 75, semanticPartial: false,
+    contactsState: "unavailable", updateState: "available", latestVersion: "3.5.0",
+  };
+  assert.equal(await replacement.recordHostStatus(fast, {
+    ...status, token: BACKEND_TOKEN, url: BACKEND_URL, checkedAt: "unexpected-clock", lastError: "synthetic item",
+  }), true);
   assert.equal(await first.recordHostStatus(slow, { state: "unreachable" }), false);
   const [user] = await first.listUsers();
   const { checkedAt, ...details } = user.hostStatus;
   assert.ok(Number.isFinite(Date.parse(checkedAt)));
   assert.deepEqual(details, status);
+
+  const failureCheck = await first.getHostCheck(EMAIL);
+  assert.equal(await first.recordHostStatus(failureCheck, {
+    ...status, state: "error", problem: "DATABASE_UNAVAILABLE", reason: "synthetic error detail",
+  }), true);
+  const failure = (await replacement.listUsers())[0].hostStatus;
+  assert.deepEqual(failure, { checkedAt: failure.checkedAt, problem: "DATABASE_UNAVAILABLE", state: "error" });
 
   const beforeRotate = await replacement.getHostCheck(EMAIL);
   await linkUser(first, { backendToken: "synthetic-rotated-host-status-token" });

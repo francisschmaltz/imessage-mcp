@@ -2,18 +2,27 @@ import assert from "node:assert/strict";
 import { once } from "node:events";
 import { createServer } from "node:http";
 import { test } from "node:test";
-import { probeHostStatus } from "../src/host-status.js";
+import { probeHostStatus, sanitizeHostStatus } from "../src/host-status.js";
 
 const TOKEN = "synthetic-status-backend-token-12345";
 
-test("probes aggregate host status, accepts legacy SSE, and keeps only status fields", async (t) => {
+test("probes host status using the Mac's privacy setting and keeps only diagnostic fields", async (t) => {
   const requests = [];
   const warnings = [];
   const reply = {
     jsonrpc: "2.0", id: 1,
     result: {
       structuredContent: { data: {
-        package_version: "3.4.2", index_state: { state: "ready", memory_used_bytes: 12_340_000 }, token: TOKEN,
+        package_version: "3.4.2",
+        index_state: {
+          state: "building", memory_used_bytes: 12_340_000, memory_limit_mb: 512,
+          progress: 0, indexed_messages: 0, cache_state: { state: "pending", reason: TOKEN },
+        },
+        conversation_membership: { total_messages: 147 },
+        semantic_index: { state: "ready", index_mb: 24.5, windows: 0, partial_coverage: false },
+        contacts: { state: "unavailable", reason: TOKEN },
+        update: { status: "available", latest_version: "3.4.3", download_url: TOKEN },
+        token: TOKEN,
       } },
       content: [{ type: "text", text: TOKEN }],
     },
@@ -29,7 +38,9 @@ test("probes aggregate host status, accepts legacy SSE, and keeps only status fi
       res.writeHead(401).end(TOKEN);
     } else {
       res.writeHead(200, { "content-type": "application/json" });
-      res.end(JSON.stringify({ ...reply, result: { isError: true } }));
+      res.end(JSON.stringify({ ...reply, result: {
+        isError: true, structuredContent: { error: { reason: "DATABASE_UNAVAILABLE", message: TOKEN } },
+      } }));
     }
   }).listen(0, "127.0.0.1");
   await once(server, "listening");
@@ -38,10 +49,13 @@ test("probes aggregate host status, accepts legacy SSE, and keeps only status fi
   const options = { warn: warning => warnings.push(warning) };
 
   assert.deepEqual(await probeHostStatus(backend, options), {
-    state: "online", version: "3.4.2", indexState: "ready", indexMb: 12.3,
+    state: "online", version: "3.4.2", indexState: "building", indexCacheState: "pending",
+    indexMb: 12.3, indexLimitMb: 512, indexProgress: 0, indexedMessages: 0, totalMessages: 147,
+    semanticState: "ready", semanticIndexMb: 24.5, semanticWindows: 0, semanticPartial: false,
+    contactsState: "unavailable", updateState: "available", latestVersion: "3.4.3",
   });
   assert.deepEqual(await probeHostStatus(backend, options), { state: "unauthorized" });
-  assert.deepEqual(await probeHostStatus(backend, options), { state: "error" });
+  assert.deepEqual(await probeHostStatus(backend, options), { state: "error", problem: "DATABASE_UNAVAILABLE" });
   assert.deepEqual(warnings, ["backend_http", "backend_http", "backend_http"]);
   assert.equal(requests[0].headers.authorization, `Bearer ${TOKEN}`);
   assert.equal(requests[0].headers["mcp-protocol-version"], "2025-06-18");
@@ -49,6 +63,15 @@ test("probes aggregate host status, accepts legacy SSE, and keeps only status fi
   assert.equal(requests[0].path, "/mcp");
   assert.deepEqual(requests[0].body, {
     jsonrpc: "2.0", id: 1, method: "tools/call",
-    params: { name: "server_status", arguments: { privacy_mode: "aggregate" } },
+    params: { name: "server_status", arguments: {} },
   });
+});
+
+test("preserves available diagnostics and omits malformed or absent fields", () => {
+  assert.deepEqual(sanitizeHostStatus({
+    state: "online", version: TOKEN, indexMb: 0, indexLimitMb: Infinity,
+    indexedMessages: -1, totalMessages: "147", indexProgress: 10, indexState: "cold",
+    semanticState: TOKEN, semanticPartial: "false", updateState: TOKEN, latestVersion: TOKEN,
+  }), { state: "online", indexState: "cold", indexMb: 0 });
+  assert.deepEqual(sanitizeHostStatus({ state: "error", problem: TOKEN }), { state: "error" });
 });
