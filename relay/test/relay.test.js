@@ -98,6 +98,7 @@ async function start(t) {
     async complete(url, flow) {
       assert.equal(url.searchParams.get("state"), flow.state);
       const name = url.searchParams.get("code");
+      if (name === "provider-error") throw new Error("synthetic-provider-secret");
       return { issuer: duoIssuer, email: `${name}@example.test`, subject: `duo-${name}` };
     },
   };
@@ -276,7 +277,9 @@ test("one Open WebUI client gets isolated grants with shared state, refresh and 
   assert.equal(macRequests.length, 2);
   assert.equal((await connect(client, "uninvited")).location.searchParams.get("error"), "access_denied");
   await store.saveUser({ email: "invited@example.test", enabled: true });
-  assert.equal((await connect(client, "invited")).location.searchParams.get("error"), "access_denied");
+  const unassigned = (await connect(client, "invited")).location.searchParams;
+  assert.equal(unassigned.get("error"), "access_denied");
+  assert.match(unassigned.get("error_description"), /No enabled MCP backend is assigned/);
   assert.equal(macRequests.length, 2);
   assert.match(logs.find(entry => entry.code === "account_not_invited")?.reason ?? "", /has not been added/);
   assert.match(logs.find(entry => entry.code === "account_backend_missing")?.reason ?? "", /no Mac backend assigned/);
@@ -286,7 +289,9 @@ test("one Open WebUI client gets isolated grants with shared state, refresh and 
 test("Duo admin login, CSRF-protected logout and non-admin denial", databaseTest, async t => {
   const { endpoint, store, logs, drainActivity } = await start(t);
   const client = browser(endpoint);
-  assert.equal((await followDuo(client, await client("/admin"), "first")).status, 403);
+  const denied = await followDuo(client, await client("/admin"), "first");
+  assert.equal(denied.status, 403);
+  assert.match(await denied.text(), /Duo email needs to be listed in ADMIN_EMAILS/);
   assert.match(logs.find(entry => entry.code === "admin_not_allowed")?.reason ?? "", /ADMIN_EMAILS/);
   const callback = await followDuo(client, await client("/admin"), "admin");
   assert.equal(callback.headers.get("location"), "/admin");
@@ -320,5 +325,20 @@ test("Duo admin login, CSRF-protected logout and non-admin denial", databaseTest
   assert.equal((await logout("wrong")).status, 403);
   assert.equal((await logout(csrf)).status, 200);
   assert.equal((await client("/admin")).status, 303);
+  await drainActivity();
+});
+
+test("Duo verification failure gets distinct feedback in admin and Open WebUI sign-in", databaseTest, async t => {
+  const { endpoint, logs, drainActivity } = await start(t);
+  const client = browser(endpoint);
+  const failed = await followDuo(client, await client("/admin"), "provider-error");
+  assert.equal(failed.status, 502);
+  assert.match(await failed.text(), /could not verify the Duo sign-in.*stderr logs/);
+  assert.equal(logs.find(entry => entry.event === "admin_sign_in" && entry.code === "duo_failed")?.status, 502);
+
+  const oauth = (await connect(client, "provider-error")).location.searchParams;
+  assert.equal(oauth.get("error"), "access_denied");
+  assert.match(oauth.get("error_description"), /could not verify the Duo sign-in/);
+  assert.doesNotMatch(JSON.stringify(logs), /synthetic-provider-secret/);
   await drainActivity();
 });

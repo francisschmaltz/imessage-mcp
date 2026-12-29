@@ -19,7 +19,7 @@ function signIdToken(payload, kid) {
 
 function mockProvider({
   metadata = {}, claims = {}, userInfo = {}, kid = jwk.kid, configuredIssuer = issuer,
-  discoveryUrl = `${issuer}/.well-known/openid-configuration`, tokenError, responses = new Map(),
+  discoveryUrl = `${issuer}/.well-known/openid-configuration`, tokenError, corruptSignature = false, responses = new Map(),
 } = {}) {
   const requests = [];
   let nonce;
@@ -47,10 +47,17 @@ function mockProvider({
     if (url === `${issuer}/token`) {
       if (tokenError) return Response.json(tokenError, { status: 401 });
       const now = Math.floor(Date.now() / 1_000);
-      const idToken = signIdToken({
+      let idToken = signIdToken({
         iss: issuer, sub: subject, aud: clientId, iat: now, exp: now + 60, nonce, email: ' User@Example.NET ',
         ...claims,
       }, kid);
+      if (corruptSignature) {
+        const parts = idToken.split('.');
+        const signature = Buffer.from(parts[2], 'base64url');
+        signature[0] ^= 1;
+        parts[2] = signature.toString('base64url');
+        idToken = parts.join('.');
+      }
       return Response.json({ access_token: 'synthetic-access-token', token_type: 'Bearer', id_token: idToken });
     }
     if (url === `${issuer}/jwks`) return Response.json({ keys: [jwk] });
@@ -214,4 +221,35 @@ test('Duo diagnostics report the upstream status and reject raw provider details
   assert.equal(invalidClient.code, 'duo_client_auth_failed');
   assert.equal(invalidClient.upstreamStatus, 401);
   assert.doesNotMatch(JSON.stringify(invalidClient), /synthetic-provider-secret/);
+});
+
+test('Duo diagnostics distinguish callback, token exchange and signing failures', async () => {
+  const tokenResponse = respond => ({ responses: new Map([[`${issuer}/token`, respond]]) });
+  const cases = [
+    [{}, 'duo_callback_invalid', /missing the authorization code/, undefined, callback => callback.searchParams.delete('code')],
+    [tokenResponse(() => Response.json({ error: 'invalid_grant', error_description: 'synthetic-private-detail' }, { status: 400 })),
+      'duo_token_rejected', /rejected the authorization code/, 400],
+    [tokenResponse(() => new Response('synthetic-private-detail', { status: 403 })), 'duo_provider_http_error', /HTTP 403/, 403],
+    [tokenResponse(() => Response.json({ access_token: 'synthetic-private-detail', token_type: 'Bearer' })),
+      'duo_token_response_invalid', /invalid id_token field/],
+    [{ claims: { nonce: undefined, private_detail: 'synthetic-private-detail' } }, 'duo_identity_invalid', /missing its required nonce claim/],
+    [{ claims: { aud: 'synthetic-private-detail' } }, 'duo_identity_invalid', /invalid aud claim/],
+    [{ corruptSignature: true }, 'duo_identity_invalid', /signature did not verify/],
+    [{ kid: 'synthetic-private-detail' }, 'duo_signing_keys_invalid', /signing key set/],
+  ];
+  for (const [options, code, reason, upstreamStatus, editCallback] of cases) {
+    const mock = mockProvider(options);
+    const duo = await mock.create();
+    const flow = await duo.begin();
+    const callback = mock.callback(flow);
+    editCallback?.(callback);
+    await assert.rejects(duo.complete(callback, flow), error => {
+      const diagnostic = duoFailure(error);
+      assert.equal(diagnostic.code, code);
+      assert.equal(diagnostic.upstreamStatus, upstreamStatus);
+      assert.match(diagnostic.reason, reason);
+      assert.doesNotMatch(JSON.stringify(diagnostic), /synthetic-private-detail/);
+      return true;
+    });
+  }
 });

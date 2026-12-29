@@ -12,6 +12,8 @@ const BROWSER_COOKIE = "__Host-relay-browser";
 const ADMIN_COOKIE = "__Host-relay-admin";
 const FLOW_TTL = 10 * 60;
 const ADMIN_TTL = 8 * 60 * 60;
+const DUO_VERIFICATION_FAILED = "The relay could not verify the Duo sign-in.";
+const duoAccessDenials = new Set(["duo_access_denied", "duo_email_missing", "duo_email_unverified"]);
 const randomId = () => randomBytes(32).toString("base64url");
 const opaque = /^[A-Za-z0-9_-]{20,128}$/;
 // The ingress can send the Nomad service name as the upstream Host.
@@ -131,11 +133,11 @@ export function createRelay({ config, store, duo, checkHost, log = () => {} }) {
       return;
     }
     let identity;
-    let denial;
+    let duoDenial;
     try {
       identity = await duo.complete(url, flow);
     } catch (error) {
-      denial = duoFailure(error);
+      duoDenial = duoFailure(error);
     }
 
     const admin = !flow.interactionUid;
@@ -143,16 +145,23 @@ export function createRelay({ config, store, duo, checkHost, log = () => {} }) {
     const account = identity && (!admin || config.adminEmails.has(identity.email))
       ? await store.bindIdentity(identity, { admin, onDenied: code => { denialCode = code; } })
       : undefined;
-    if (!account && !denial) denial = { code: denialCode, reason: identityReasons[denialCode] };
+    const denial = duoDenial ?? { code: denialCode, reason: identityReasons[denialCode] };
     if (!admin) {
       if (!account) log({ event: "mcp_sign_in", result: "denied", ...denial });
-      await store.putTransient("duo-result", flow.interactionUid, { accountId: account?.id, browser }, FLOW_TTL);
+      await store.putTransient("duo-result", flow.interactionUid, {
+        accountId: account?.id, browser, duoVerificationFailed: Boolean(duoDenial),
+      }, FLOW_TTL);
       redirect(res, `${INTERACTION_PATH}/${flow.interactionUid}`);
       return;
     }
     if (!account) {
-      log({ event: "admin_sign_in", result: "denied", status: 403, ...denial });
-      respond(res, 403, "This Duo account cannot administer the relay.");
+      const status = duoDenial && !duoAccessDenials.has(duoDenial.code) ? 502 : 403;
+      let message = "This Duo account cannot administer the relay.";
+      if (status === 502) message = `${DUO_VERIFICATION_FAILED} Check the relay’s stderr logs.`;
+      else if (duoDenial) message = duoDenial.reason;
+      else if (denialCode === "admin_not_allowed") message = "Your Duo email needs to be listed in ADMIN_EMAILS to administer the relay.";
+      log({ event: "admin_sign_in", result: "denied", status, ...denial });
+      respond(res, status, message);
       return;
     }
     const oldSession = cookie(req, ADMIN_COOKIE);
@@ -194,7 +203,8 @@ export function createRelay({ config, store, duo, checkHost, log = () => {} }) {
       else if (!result) log({ event: "mcp_sign_in", result: "denied", code: "duo_result_expired", reason: identityReasons.duo_result_expired });
       await provider.interactionFinished(req, res, result?.accountId
         ? { login: { accountId: result.accountId } }
-        : { error: "access_denied", error_description: "No enabled MCP backend is assigned to this Duo account." },
+        : { error: "access_denied", error_description: result?.duoVerificationFailed
+          ? DUO_VERIFICATION_FAILED : "No enabled MCP backend is assigned to this Duo account." },
       { mergeWithLastSubmission: false });
       return;
     }

@@ -18,13 +18,23 @@ const duoReasons = {
   duo_callback_invalid: 'The Duo callback lacked valid sign-in state or used an unexpected redirect URL.',
   duo_access_denied: 'Duo denied the authorization request.',
   duo_client_auth_failed: 'Duo rejected the relay credentials. Check DUO_CLIENT_ID and DUO_CLIENT_SECRET.',
-  duo_token_exchange_failed: 'Duo did not complete the authorization code exchange.',
+  duo_token_exchange_failed: 'The relay could not finish the Duo token request or verify the returned ID token.',
   duo_identity_invalid: 'Duo returned an identity that could not be verified.',
   duo_userinfo_failed: 'The relay could not verify the Duo UserInfo response.',
   duo_email_unverified: 'Duo reported that the account’s email address is unverified.',
   duo_email_missing: 'Duo did not return a usable email address. Check the directory email mapping and email scope.',
   duo_failed: 'Duo authentication failed.',
 };
+
+const tokenRejections = new Map([
+  ['invalid_request', 'Duo rejected the token request as invalid. Check the redirect URL and that authorization code and PKCE S256 are enabled.'],
+  ['invalid_grant', 'Duo rejected the authorization code. It may have expired, been used, or failed Duo’s redirect URL or PKCE check. Start a new sign-in.'],
+  ['unauthorized_client', 'Duo has not authorized this client to use the authorization code grant. Check the Duo application settings.'],
+  ['unsupported_grant_type', 'Duo does not accept the authorization code grant on this token endpoint. Check the Duo application settings.'],
+  ['invalid_scope', 'Duo rejected a requested scope. Check that the application enables openid and email.'],
+  ['server_error', 'Duo reported an internal error while processing the token request.'],
+  ['temporarily_unavailable', 'Duo reported that its token endpoint is temporarily unavailable.'],
+]);
 
 class DuoError extends Error {
   constructor(message, code, { upstreamStatus, errorCode, reason } = {}) {
@@ -41,9 +51,69 @@ export function duoFailure(error) {
   return { code, reason: reason ?? duoReasons[code], ...(upstreamStatus && { upstreamStatus }), ...(errorCode && { errorCode }) };
 }
 
+function codeGrantFailure(error, upstreamStatus) {
+  const detail = error?.cause?.message ?? '';
+  const errorCode = error?.code;
+  if (error instanceof oidc.ResponseBodyError) {
+    if (error.error === 'invalid_client') return { code: 'duo_client_auth_failed', upstreamStatus };
+    const reason = tokenRejections.get(error.error) ?? 'Duo returned an OAuth error from its token endpoint.';
+    return { code: 'duo_token_rejected', reason, upstreamStatus };
+  }
+  if (upstreamStatus && upstreamStatus !== 200) {
+    return { code: 'duo_provider_http_error', upstreamStatus,
+      reason: `Duo returned HTTP ${upstreamStatus} while the relay was exchanging the code or fetching signing keys.` };
+  }
+  if (detail === 'no authorization code in "callbackParameters"') {
+    return { code: 'duo_callback_invalid', reason: 'The Duo callback was missing the authorization code.' };
+  }
+  const duplicate = /^"(code|state|iss|error|response|token|id_token)" parameter must be provided only once$/.exec(detail)?.[1];
+  if (duplicate) {
+    return { code: 'duo_callback_invalid', errorCode, reason: `The Duo callback repeated the ${duplicate} parameter.` };
+  }
+  if (error?.cause?.cause?.parameters instanceof URLSearchParams) {
+    const parameter = /"(iss|state)"/.exec(detail)?.[1];
+    const reason = parameter ? `The Duo callback had a missing or mismatched ${parameter} parameter.`
+      : 'The Duo callback used an unexpected authorization response format.';
+    return { code: 'duo_callback_invalid', errorCode, reason };
+  }
+
+  // The pinned OIDC library may attach credentials, tokens or claims to an error. Only log fixed text and known field names.
+  const field = /^"response" body "(access_token|token_type|expires_in|refresh_token|scope|id_token)" property /.exec(detail)?.[1];
+  if (field) return { code: 'duo_token_response_invalid', errorCode, reason: `Duo’s token response had a missing or invalid ${field} field.` };
+  const claim = /^(?:unexpected )?(?:JWT|ID Token) "(iss|aud|exp|iat|nbf|sub|nonce|azp|auth_time)"/.exec(detail)?.[1];
+  if (claim) {
+    const issue = detail.endsWith('claim missing') ? 'was missing its required' : 'had an invalid';
+    return { code: 'duo_identity_invalid', errorCode, reason: `Duo’s ID token ${issue} ${claim} claim.` };
+  }
+  if (detail === 'unexpected JWT "alg" header parameter') {
+    return { code: 'duo_identity_invalid', errorCode, reason: 'Duo did not sign the ID token with RS256.' };
+  }
+  if (detail === 'JWT signature verification failed') {
+    return { code: 'duo_identity_invalid', errorCode, reason: 'The ID token signature did not verify against Duo’s signing key.' };
+  }
+  if (errorCode === 'OAUTH_KEY_SELECTION_FAILED' || /^"response" body "keys" property /.test(detail)) {
+    return { code: 'duo_signing_keys_invalid', errorCode, reason: 'Duo’s signing key set did not contain a usable, unambiguous key for the ID token.' };
+  }
+  if (detail === 'unsupported `token_type` value') {
+    return { code: 'duo_token_response_invalid', errorCode, reason: 'Duo returned an unsupported access token type.' };
+  }
+  if (errorCode === 'OAUTH_RESPONSE_IS_NOT_JSON' || detail === 'failed to parse "response" body as JSON' ||
+      detail === '"response" body must be a top level object') {
+    return { code: 'duo_provider_response_invalid', errorCode, upstreamStatus,
+      reason: 'Duo returned an invalid JSON response while the relay was exchanging the code or fetching signing keys.' };
+  }
+  if (detail === 'Invalid JWT' || /^(?:failed to parse JWT (?:Header|Payload)|JWT (?:Header|Payload) must be )/.test(detail) ||
+      errorCode === 'OAUTH_JWT_CLAIM_COMPARISON_FAILED' || errorCode === 'OAUTH_JWT_TIMESTAMP_CHECK_FAILED') {
+    return { code: 'duo_identity_invalid', errorCode, reason: 'Duo returned a malformed ID token or one that failed claim validation.' };
+  }
+  if (errorCode === 'OAUTH_UNSUPPORTED_OPERATION') {
+    return { code: 'duo_provider_response_invalid', errorCode, reason: 'Duo returned an unsupported authorization response, token or signing key.' };
+  }
+}
+
 function classifyFailure(error, fallback) {
   if (error instanceof DuoError) return error;
-  const status = error?.cause instanceof Response ? error.cause.status : error?.status;
+  const status = error?.status ?? error?.response?.status ?? (error?.cause instanceof Response ? error.cause.status : undefined);
   const upstreamStatus = Number.isInteger(status) && status >= 100 && status <= 599 ? status : undefined;
   const connectivity = connectivityFailure(error);
   if (connectivity) {
@@ -64,15 +134,8 @@ function classifyFailure(error, fallback) {
     return { code: error.error === 'access_denied' ? 'duo_access_denied' : 'duo_callback_invalid' };
   }
   if (fallback === 'duo_token_exchange_failed') {
-    if (error?.code === 'OAUTH_INVALID_RESPONSE' && error.cause?.cause?.parameters instanceof URLSearchParams) {
-      return { code: 'duo_callback_invalid' };
-    }
-    if ((error instanceof oidc.ResponseBodyError && error.error === 'invalid_client') || upstreamStatus === 401) {
-      return { code: 'duo_client_auth_failed', upstreamStatus };
-    }
-    if (['OAUTH_JWT_CLAIM_COMPARISON_FAILED', 'OAUTH_JWT_TIMESTAMP_CHECK_FAILED', 'OAUTH_KEY_SELECTION_FAILED'].includes(error?.code)) {
-      return { code: 'duo_identity_invalid' };
-    }
+    const diagnostic = codeGrantFailure(error, upstreamStatus);
+    if (diagnostic) return diagnostic;
   }
   return { code: fallback, upstreamStatus };
 }
