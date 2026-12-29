@@ -221,8 +221,9 @@ async function sendAttachment(req: IncomingMessage, res: ServerResponse, runtime
   }
   const { attachment_id, variant, reference } = (body ?? {}) as Record<string, unknown>;
   const alternateVariant = direct ? "inspect" : "preview";
+  const audioPreview = !direct && variant === "audio-preview";
   if (typeof attachment_id !== "number" || !Number.isSafeInteger(attachment_id) || attachment_id <= 0 ||
-    (variant !== "original" && variant !== alternateVariant) ||
+    (variant !== "original" && variant !== alternateVariant && !audioPreview) ||
     (direct && variant === "original" && (typeof reference !== "string" || !/^[A-Za-z0-9_-]{43}$/.test(reference)))) {
     json(res, 400, { error: "invalid_attachment_request" });
     return;
@@ -232,7 +233,7 @@ async function sendAttachment(req: IncomingMessage, res: ServerResponse, runtime
     json(res, 404, { error: "attachment_not_found" });
     return;
   }
-  const fileVariant = variant === "original" ? (direct ? "stream" : "original") : alternateVariant;
+  const fileVariant = variant === "original" ? (direct ? "stream" : "original") : audioPreview ? "audio-preview" : alternateVariant;
   const download = await openAttachmentDownload(record, fileVariant, {
     home: userInfo().homedir,
     range: req.headers.range,
@@ -241,7 +242,7 @@ async function sendAttachment(req: IncomingMessage, res: ServerResponse, runtime
   if (download.kind === "metadata") {
     if (download.reason === "not_downloaded") json(res, 404, { error: "attachment_not_downloaded" });
     else if (download.reason === "too_large") json(res, 413, { error: "attachment_too_large" });
-    else if (variant === "preview") json(res, 415, { error: "attachment_preview_unavailable" });
+    else if (variant === "preview" || audioPreview) json(res, 415, { error: "attachment_preview_unavailable" });
     else json(res, 404, { error: "attachment_not_found" });
     return;
   }

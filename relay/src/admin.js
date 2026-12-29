@@ -5,6 +5,8 @@ import { postgresFailure } from './startup-diagnostics.js';
 
 const MAX_FORM_BYTES = 24 * 1024;
 const LOGS_PATH = '/admin?tab=logs';
+const ATTACHMENTS_PATH = '/admin?tab=attachments';
+const attachmentAdminId = /^[0-9a-f]{64}$/;
 const eventLabels = {
   mcp_request: 'MCP request',
   attachment_request: 'Attachment request',
@@ -51,6 +53,10 @@ const hostCheckTime = new Intl.DateTimeFormat('en-US', {
   month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit', hourCycle: 'h23', timeZone: 'UTC', timeZoneName: 'short',
 });
 const hostNumber = new Intl.NumberFormat('en-US', { maximumFractionDigits: 1 });
+const attachmentTime = new Intl.DateTimeFormat('en-US', {
+  year: 'numeric', month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit',
+  hourCycle: 'h23', timeZone: 'UTC', timeZoneName: 'short',
+});
 const style = `
   :root {
     color-scheme: light dark;
@@ -193,12 +199,37 @@ const style = `
   .activity small { display: block; }
   .activity-user { overflow-wrap: anywhere; }
   .activity .error { color: var(--error); }
+  .usage { display: flex; flex-wrap: wrap; gap: .5rem 1.5rem; margin: 0; padding: 0 1rem .875rem; font-size: .875rem; }
+  .usage div { display: flex; gap: .5rem; }
+  .usage dt { color: var(--muted); }
+  .usage dd { margin: 0; font-weight: 600; font-variant-numeric: tabular-nums; }
+  .attachment-links { margin: 0; padding: 0; list-style: none; }
+  .attachment-links li {
+    display: grid;
+    grid-template-columns: minmax(0, 1.3fr) minmax(0, 1fr) minmax(14rem, .9fr);
+    align-items: center;
+    gap: .625rem 1rem;
+    padding: .75rem 1rem;
+    border-top: 1px solid var(--line);
+    font-size: .875rem;
+  }
+  .attachment-links li > div:first-child { overflow-wrap: anywhere; }
+  .attachment-links small { display: block; }
+  .attachment-links time { font-variant-numeric: tabular-nums; }
+  .attachment-actions, .attachment-pages { display: flex; flex-wrap: wrap; gap: .5rem; align-items: center; }
+  .attachment-actions button:disabled { opacity: .6; cursor: default; }
+  .attachment-pages { padding: .75rem 1rem; border-top: 1px solid var(--line); font-size: .875rem; }
+  .attachment-pages a { color: var(--text); }
   [role=alert], [role=status] { margin-bottom: 1rem; padding: .625rem .75rem; border-inline-start: 2px solid; background: var(--surface); font-size: .875rem; }
   [role=alert] { color: var(--error); }
   @media (max-width: 52rem) {
     header, main { padding-inline: .875rem; }
     .layout { grid-template-columns: minmax(0, 1fr); }
     .activity th:first-child, .activity th:nth-child(2) { width: auto; }
+  }
+  @media (max-width: 42rem) {
+    .attachment-links li { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); }
+    .attachment-actions { grid-column: 1 / -1; }
   }
   @media (max-width: 30rem) {
     summary { grid-template-columns: minmax(0, 1fr) .625rem; gap: .1875rem .75rem; }
@@ -250,6 +281,9 @@ const adminStoreActions = {
   read_assignment: 'read the current backend assignment before saving',
   save_assignment: 'save the backend assignment',
   read_activity: 'load the recent relay activity',
+  list_attachments: 'load the attachment links',
+  extend_attachment: 'extend an attachment link',
+  revoke_attachment: 'revoke an attachment link',
 };
 
 function logAdminStoreFailure(log, operation, error, status) {
@@ -402,14 +436,71 @@ async function renderLogs(res, csrf, store, log) {
     <thead><tr><th scope="col">Time (UTC)</th><th scope="col">User / event</th><th scope="col">Result</th></tr></thead>
     <tbody>${entries.map(activityRow).join('')}</tbody>
   </table>` : '<p class="empty">No recent activity.</p>';
+  const totals = entries.reduce((total, entry) => ({
+    messages: total.messages + (entry.messagesReturned ?? 0),
+    images: total.images + (entry.imagesReturned ?? 0),
+  }), { messages: 0, images: 0 });
   render(res, csrf, `
     <section class="panel" aria-labelledby="activity-title">
       <h2 id="activity-title">Recent activity</h2>
+      <dl class="usage" aria-label="Totals for recent activity">
+        <div><dt>Messages returned</dt><dd>${totals.messages.toLocaleString('en-US')}</dd></div>
+        <div><dt>Images returned</dt><dd>${totals.images.toLocaleString('en-US')}</dd></div>
+      </dl>
       ${activity}
     </section>`, { logs: true });
 }
 
-function render(res, csrf, content, { status = 200, close, logs = false } = {}) {
+function timeLeft(expiresAt, now) {
+  const minutes = Math.ceil((expiresAt.getTime() - now) / 60_000);
+  if (minutes <= 0) return 'Expired';
+  if (minutes < 60) return `${minutes} min left`;
+  if (minutes < 24 * 60) return `${Math.ceil(minutes / 60)} hr left`;
+  const days = Math.ceil(minutes / (24 * 60));
+  return `${days} ${days === 1 ? 'day' : 'days'} left`;
+}
+
+function attachmentPagePath(before) {
+  return before ? `${ATTACHMENTS_PATH}&before=${before}` : ATTACHMENTS_PATH;
+}
+
+function attachmentRow({ id, email, attachmentId, size, expiresAt, maxExpiresAt, active }, csrf, pagePath, now) {
+  const expiry = new Date(expiresAt);
+  const canExtend = active && expiry.getTime() < new Date(maxExpiresAt).getTime();
+  const sizeText = size == null ? '' : size < 1_000_000
+    ? ` · ${hostNumber.format(size / 1_000)} kB` : ` · ${hostNumber.format(size / 1_000_000)} MB`;
+  return `<li>
+    <div><strong>${escapeHtml(email ?? '—')}</strong><small>Attachment ${escapeHtml(attachmentId)}${sizeText}</small></div>
+    <div>${active ? timeLeft(expiry, now) : 'Unavailable'}<small>Expires <time datetime="${expiry.toISOString()}">${attachmentTime.format(expiry)}</time></small>${active && !canExtend ? '<small>180-day limit reached</small>' : ''}</div>
+    <form class="attachment-actions" action="${escapeHtml(pagePath)}" method="post" aria-label="Manage attachment ${escapeHtml(attachmentId)} for ${escapeHtml(email ?? 'this user')}">
+      ${csrf}<input type="hidden" name="attachmentLinkId" value="${escapeHtml(id)}">
+      <button type="submit" name="action" value="extend-attachment"${canExtend ? '' : ' disabled'}>Extend 90 days</button>
+      <button type="submit" name="action" value="revoke-attachment">Revoke</button>
+    </form>
+  </li>`;
+}
+
+async function renderAttachments(res, csrf, store, before, { status, notice, changed, close } = {}) {
+  const { links, next } = await adminStore('list_attachments', () => store.listAttachmentLinks({ before }));
+  const now = Date.now();
+  const pagePath = attachmentPagePath(before);
+  const list = links.length
+    ? `<ul class="attachment-links">${links.map(link => attachmentRow(link, csrf, pagePath, now)).join('')}</ul>`
+    : '<p class="empty">No attachment links on this page.</p>';
+  const pages = before || next ? `<nav class="attachment-pages" aria-label="Attachment pages">
+    ${before ? `<a href="${ATTACHMENTS_PATH}">First page</a>` : ''}
+    ${next ? `<a href="${escapeHtml(attachmentPagePath(next))}">Next page</a>` : ''}
+  </nav>` : '';
+  render(res, csrf, `
+    ${notice ? `<p role="alert">${escapeHtml(notice)}</p>` : ''}
+    ${changed === 'extended' ? '<p role="status">Link extended.</p>' : ''}
+    ${changed === 'revoked' ? '<p role="status">Link revoked.</p>' : ''}
+    <section class="panel" aria-labelledby="attachment-title">
+      <h2 id="attachment-title">Attachment links</h2>${list}${pages}
+    </section>`, { status, close, attachments: true });
+}
+
+function render(res, csrf, content, { status = 200, close, logs = false, attachments = false } = {}) {
   const page = `<!doctype html>
 <html lang="en">
 <head>
@@ -425,8 +516,9 @@ function render(res, csrf, content, { status = 200, close, logs = false } = {}) 
   </header>
   <main>
     <nav class="tabs" aria-label="Admin sections">
-      <a href="/admin"${logs ? '' : ' aria-current="page"'}>Users</a>
+      <a href="/admin"${logs || attachments ? '' : ' aria-current="page"'}>Users</a>
       <a href="${LOGS_PATH}"${logs ? ' aria-current="page"' : ''}>Logs</a>
+      <a href="${escapeHtml(ATTACHMENTS_PATH)}"${attachments ? ' aria-current="page"' : ''}>Attachments</a>
     </nav>
     ${content}
   </main>
@@ -543,36 +635,69 @@ async function saveUser(form, { store, validateBackendUrl, checkHost }) {
   if (backendUrl) checkHost?.(email);
 }
 
+async function saveAttachmentLink(form, store) {
+  const id = form.get('attachmentLinkId');
+  if (!attachmentAdminId.test(id ?? '')) {
+    throw new FormError(400, 'admin_attachment_id_invalid', 'Select an attachment link.');
+  }
+  const action = form.get('action');
+  if (action === 'extend-attachment') {
+    const outcome = await adminStore('extend_attachment', () => store.extendAttachmentLink(id));
+    if (outcome === 'extended') return outcome;
+    if (outcome === 'at_limit') {
+      throw new FormError(409, 'admin_attachment_limit', 'This link has reached its 180-day limit.');
+    }
+  } else if (action === 'revoke-attachment') {
+    if (await adminStore('revoke_attachment', () => store.revokeAttachmentLink(id))) return 'revoked';
+  } else {
+    throw new FormError(400, 'admin_attachment_action_invalid', 'Select Extend or Revoke.');
+  }
+  throw new FormError(404, 'admin_attachment_unavailable', 'This link is no longer available.');
+}
+
 async function handleAdminPage(req, res, options, log) {
   const { store, csrfToken } = options;
   const csrf = `<input type="hidden" name="csrf" value="${escapeHtml(csrfToken)}">`;
+  const { searchParams } = new URL(req.url, 'http://localhost');
+  const tab = searchParams.get('tab');
+  const cursor = searchParams.get('before');
+  const before = attachmentAdminId.test(cursor ?? '') ? cursor : undefined;
   if (req.method === 'GET') {
-    const { searchParams } = new URL(req.url, 'http://localhost');
-    if (searchParams.get('tab') === 'logs') await renderLogs(res, csrf, store, log);
+    if (tab === 'logs') await renderLogs(res, csrf, store, log);
+    else if (tab === 'attachments') await renderAttachments(res, csrf, store, before, { changed: searchParams.get('changed') });
     else renderUsers(res, csrf, await adminStore('list_users', () => store.listUsers()), { saved: searchParams.get('saved') === '1' });
     return;
   }
   if (req.method !== 'POST') {
     log({ event: 'admin_request', result: 'method_rejected', level: 'warn', operation: 'admin_page', status: 405,
-      code: 'admin_method_invalid', reason: 'The admin page accepts GET to view and POST to save assignments.' });
+      code: 'admin_method_invalid', reason: 'The admin page accepts GET to view and POST to apply changes.' });
     res.writeHead(405, { ...privateHeaders, allow: 'GET, POST' });
     res.end();
     return;
   }
 
+  let location = '/admin?saved=1';
   try {
     const form = await readVerifiedForm(req, csrfToken);
-    await saveUser(form, options);
+    if (tab === 'attachments') {
+      const changed = await saveAttachmentLink(form, store);
+      log({ event: 'admin_request', result: 'ok', operation: changed === 'extended' ? 'extend_attachment' : 'revoke_attachment', status: 303 });
+      location = `${attachmentPagePath(before)}&changed=${changed}`;
+    } else {
+      await saveUser(form, options);
+    }
   } catch (error) {
     if (!(error instanceof FormError)) throw error;
-    logFormRejection(log, 'save_assignment', error);
+    logFormRejection(log, tab === 'attachments' ? 'manage_attachment' : 'save_assignment', error);
     const close = error.status === 413 || error.status === 415;
     if (close) req.resume();
-    renderUsers(res, csrf, await adminStore('list_users', () => store.listUsers()), { status: error.status, notice: error.message, close });
+    const presentation = { status: error.status, notice: error.message, close };
+    if (tab === 'attachments') await renderAttachments(res, csrf, store, before, presentation);
+    else renderUsers(res, csrf, await adminStore('list_users', () => store.listUsers()), presentation);
     return;
   }
 
-  res.writeHead(303, { ...privateHeaders, location: '/admin?saved=1' });
+  res.writeHead(303, { ...privateHeaders, location });
   res.end();
 }
 

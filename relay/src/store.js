@@ -1,11 +1,20 @@
 import { createCipheriv, createDecipheriv, createHmac, hkdfSync, randomBytes, randomUUID } from "node:crypto";
 import { errors } from "oidc-provider";
 import { ACTIVITY_LIMIT } from "./activity.js";
+import { ATTACHMENT_LINK_KIND, ATTACHMENT_LINK_TTL_SECONDS } from "./attachment-links.js";
 import { normalizeEmail } from "./config.js";
 import { sanitizeHostStatus } from "./host-status.js";
 
 const NONCE_BYTES = 12;
 const TAG_BYTES = 16;
+const ATTACHMENT_LINK_PAGE_SIZE = 50;
+const attachmentAdminId = /^[a-f0-9]{64}$/;
+const attachmentPeriod = `interval '${ATTACHMENT_LINK_TTL_SECONDS} seconds'`;
+const attachmentMaxPeriod = `interval '${ATTACHMENT_LINK_TTL_SECONDS * 2} seconds'`;
+// Previously issued download links had a fixed 90-day lifetime.
+const attachmentIssuedAt = `COALESCE(attachment_issued_at, expires_at - ${attachmentPeriod})`;
+const attachmentGrantOpen = `(grant_record.expires_at IS NULL OR grant_record.expires_at > clock_timestamp()
+  OR grant_record.attachment_links_until > clock_timestamp())`;
 const GRANT_MODELS = new Set([
   "AccessToken", "AuthorizationCode", "RefreshToken", "DeviceCode",
   "BackchannelAuthenticationRequest", "PreAuthorizedCode",
@@ -118,6 +127,7 @@ export async function openStore(pool, stateKey) {
           expires_at timestamptz NOT NULL,
           PRIMARY KEY (kind, id)
         );
+        ALTER TABLE relay_transient_records ADD COLUMN IF NOT EXISTS attachment_issued_at timestamptz;
         CREATE INDEX IF NOT EXISTS relay_transient_expiration ON relay_transient_records (expires_at);
         CREATE SEQUENCE IF NOT EXISTS relay_activity_id_seq;
         CREATE TABLE IF NOT EXISTS relay_activity (
@@ -132,7 +142,10 @@ export async function openStore(pool, stateKey) {
         );
         ALTER TABLE relay_activity
           ADD COLUMN IF NOT EXISTS account_id text,
-          ADD COLUMN IF NOT EXISTS account_activity_id bigint;
+          ADD COLUMN IF NOT EXISTS account_activity_id bigint,
+          ADD COLUMN IF NOT EXISTS messages_returned integer,
+          ADD COLUMN IF NOT EXISTS images_returned integer,
+          ADD COLUMN IF NOT EXISTS usage_activity_id bigint;
       `);
       await client.query(
         "INSERT INTO relay_metadata VALUES ('key_check', $1) ON CONFLICT DO NOTHING",
@@ -289,6 +302,11 @@ export async function openStore(pool, stateKey) {
     ]));
   }
 
+  function matchesAttachmentAssignment(row, binding) {
+    return Boolean(row?.enabled && row.issuer && row.backend_url && row.backend_secret &&
+      attachmentAssignment(row) === binding?.assignment);
+  }
+
   async function findBackend(id, bearer, onDenied, { attachmentLink = false } = {}) {
     const token = index("AccessToken", bearer);
     if (bearer !== undefined && !token) return undefined;
@@ -327,15 +345,15 @@ export async function openStore(pool, stateKey) {
     if (!binding || typeof binding.grant !== "string" || typeof binding.generation !== "string"
       || typeof binding.assignment !== "string") return undefined;
     const { rows: [row] } = await pool.query(`
-      SELECT id, backend_url, backend_secret, issuer, subject
+      SELECT id, enabled, backend_url, backend_secret, issuer, subject
       FROM relay_users WHERE id = $1 AND enabled AND backend_url IS NOT NULL AND issuer IS NOT NULL
         AND EXISTS (
-          SELECT 1 FROM relay_oauth_records
+          SELECT 1 FROM relay_oauth_records AS grant_record
           WHERE model = 'Grant' AND id = $2 AND attachment_generation = $3 AND account = $4
-            AND (expires_at IS NULL OR expires_at > clock_timestamp() OR attachment_links_until > clock_timestamp())
+            AND ${attachmentGrantOpen}
         )
     `, [id, binding.grant, binding.generation, index("account", id)]);
-    return row && attachmentAssignment(row) === binding.assignment ? backendFor(row) : undefined;
+    return matchesAttachmentAssignment(row, binding) ? backendFor(row) : undefined;
   }
 
   function oauthPayload(record) {
@@ -439,14 +457,15 @@ export async function openStore(pool, stateKey) {
     if (!Number.isFinite(ttlSeconds) || ttlSeconds <= 0) throw new Error("Set a positive state lifetime.");
     const key = index(`transient:${kind}`, id);
     await pool.query(`
-      INSERT INTO relay_transient_records VALUES ($1, $2, $3, clock_timestamp() + $4::double precision * interval '1 second')
+      INSERT INTO relay_transient_records (kind, id, payload, expires_at)
+      VALUES ($1, $2, $3, clock_timestamp() + $4::double precision * interval '1 second')
       ON CONFLICT (kind, id) DO UPDATE SET payload = excluded.payload, expires_at = excluded.expires_at
     `, [kind, key, seal(value, ["transient", kind, key]), ttlSeconds]);
   }
 
   async function putAttachmentLink(id, value, ttlSeconds) {
     if (!Number.isFinite(ttlSeconds) || ttlSeconds <= 0) throw new Error("Set a positive state lifetime.");
-    const kind = "attachment-link";
+    const kind = ATTACHMENT_LINK_KIND;
     const key = index(`transient:${kind}`, id);
     const { accountId, binding } = value;
     // Keep the grant's revocation marker for the link's lifetime without extending OAuth access.
@@ -460,39 +479,140 @@ export async function openStore(pool, stateKey) {
           AND (relay_oauth_records.expires_at IS NULL OR relay_oauth_records.expires_at > clock_timestamp())
         RETURNING link_deadline.expires_at
       )
-      INSERT INTO relay_transient_records (kind, id, payload, expires_at)
-      SELECT $1, $2, $3, expires_at FROM retain_grant
-      ON CONFLICT (kind, id) DO UPDATE SET payload = excluded.payload, expires_at = excluded.expires_at
+      INSERT INTO relay_transient_records (kind, id, payload, expires_at, attachment_issued_at)
+      SELECT $1, $2, $3, expires_at, statement_timestamp() FROM retain_grant
+      ON CONFLICT (kind, id) DO NOTHING
     `, [kind, key, seal(value, ["transient", kind, key]), ttlSeconds,
       binding.grant, index("account", accountId), binding.generation]);
+    return rowCount === 1;
+  }
+
+  async function listAttachmentLinks({ before } = {}) {
+    const kind = ATTACHMENT_LINK_KIND;
+    if (before !== undefined && !attachmentAdminId.test(before)) return { links: [] };
+    const { rows } = await pool.query(`
+      SELECT id, payload, ${attachmentIssuedAt} AS "createdAt", expires_at AS "expiresAt",
+        ${attachmentIssuedAt} + ${attachmentMaxPeriod} AS "maxExpiresAt"
+      FROM relay_transient_records
+      WHERE kind = $1 AND ($2::text IS NULL OR id < $2) AND expires_at > clock_timestamp()
+      ORDER BY id DESC LIMIT $3
+    `, [kind, before ?? null, ATTACHMENT_LINK_PAGE_SIZE + 1]);
+    const next = rows.length > ATTACHMENT_LINK_PAGE_SIZE ? rows[ATTACHMENT_LINK_PAGE_SIZE - 1].id : undefined;
+    const page = rows.slice(0, ATTACHMENT_LINK_PAGE_SIZE).map(({ payload, ...row }) => ({
+      ...row, value: unseal(payload, ["transient", kind, row.id]),
+    }));
+    if (!page.length) return { links: [] };
+
+    const targets = page.map(({ id, value: { accountId, binding } }) => ({
+      id, account_id: accountId, account_key: index("account", accountId),
+      grant_id: binding.grant, generation: binding.generation,
+    }));
+    const { rows: routes } = await pool.query(`
+      SELECT target.id, users.email, users.enabled, users.issuer, users.subject, users.backend_url,
+        users.backend_secret, grant_record.id IS NOT NULL AS grant_available
+      FROM jsonb_to_recordset($1::jsonb)
+        AS target(id text, account_id text, account_key text, grant_id text, generation text)
+      LEFT JOIN relay_users AS users ON users.id = target.account_id
+      LEFT JOIN relay_oauth_records AS grant_record ON grant_record.model = 'Grant'
+        AND grant_record.id = target.grant_id AND grant_record.account = target.account_key
+        AND grant_record.attachment_generation = target.generation AND ${attachmentGrantOpen}
+    `, [JSON.stringify(targets)]);
+    const byId = new Map(routes.map(row => [row.id, row]));
+    const links = page.map(({ value, ...row }) => {
+      const route = byId.get(row.id);
+      return {
+        ...row, email: route.email, attachmentId: value.attachmentId, size: value.size,
+        active: route.grant_available && matchesAttachmentAssignment(route, value.binding),
+      };
+    });
+    return { links, next };
+  }
+
+  async function extendAttachmentLink(id) {
+    if (!attachmentAdminId.test(id)) return "unavailable";
+    const kind = ATTACHMENT_LINK_KIND;
+    return transaction(pool, async client => {
+      const { rows: [row] } = await client.query(`
+        SELECT payload
+        FROM relay_transient_records
+        WHERE kind = $1 AND id = $2 AND expires_at > clock_timestamp()
+      `, [kind, id]);
+      if (!row) return "unavailable";
+      const { accountId, binding } = unseal(row.payload, ["transient", kind, id]);
+      // Follow the same lock order as account edits, link issuance, and pruning.
+      const { rows: [user] } = await client.query(`
+        SELECT enabled, issuer, subject, backend_url, backend_secret FROM relay_users
+        WHERE id = $1 FOR SHARE
+      `, [accountId]);
+      if (!matchesAttachmentAssignment(user, binding)) return "unavailable";
+      const { rowCount: available } = await client.query(`
+        SELECT 1 FROM relay_oauth_records AS grant_record
+        WHERE model = 'Grant' AND id = $1 AND account = $2 AND attachment_generation = $3
+          AND ${attachmentGrantOpen} FOR UPDATE
+      `, [binding.grant, index("account", accountId), binding.generation]);
+      if (!available) return "unavailable";
+      const { rows: [link] } = await client.query(`
+        SELECT expires_at < ${attachmentIssuedAt} + ${attachmentMaxPeriod} AS can_extend
+        FROM relay_transient_records
+        WHERE kind = $1 AND id = $2 AND payload = $3 AND expires_at > clock_timestamp() FOR UPDATE
+      `, [kind, id, row.payload]);
+      if (!link) return "unavailable";
+      if (!link.can_extend) return "at_limit";
+
+      const { rows: [updated] } = await client.query(`
+        UPDATE relay_transient_records SET attachment_issued_at = ${attachmentIssuedAt},
+          expires_at = LEAST(expires_at + ${attachmentPeriod}, ${attachmentIssuedAt} + ${attachmentMaxPeriod})
+        WHERE kind = $1 AND id = $2 AND expires_at > clock_timestamp()
+        RETURNING expires_at::text
+      `, [kind, id]);
+      if (!updated) return "unavailable";
+      await client.query(`
+        UPDATE relay_oauth_records
+        SET attachment_links_until = GREATEST(attachment_links_until, $2::timestamptz)
+        WHERE model = 'Grant' AND id = $1
+      `, [binding.grant, updated.expires_at]);
+      return "extended";
+    });
+  }
+
+  async function revokeAttachmentLink(id) {
+    if (!attachmentAdminId.test(id)) return false;
+    const { rowCount } = await pool.query(`
+      DELETE FROM relay_transient_records WHERE kind = $1 AND id = $2
+    `, [ATTACHMENT_LINK_KIND, id]);
     return rowCount === 1;
   }
 
   return {
     listUsers, listHostChecks, getHostCheck, recordHostStatus,
     saveUser, bindIdentity, findUser, findBackend, findAttachmentBackend, adapter, putTransient, putAttachmentLink,
-    async appendActivity({ time, event, result, warning, status, durationMs, accountId }) {
+    listAttachmentLinks, extendAttachmentLink, revokeAttachmentLink,
+    async appendActivity({ time, event, result, warning, status, durationMs, accountId, messagesReturned, imagesReturned }) {
       // Reusing slots bounds the table across allocations. A delayed write can't replace a newer one.
       await pool.query(`
         WITH next_activity AS (SELECT nextval('relay_activity_id_seq') AS id)
         INSERT INTO relay_activity
-          (slot, id, occurred_at, event, result, warning, status, duration_ms, account_id, account_activity_id)
+          (slot, id, occurred_at, event, result, warning, status, duration_ms, account_id, account_activity_id,
+           messages_returned, images_returned, usage_activity_id)
         SELECT activity.id % ${ACTIVITY_LIMIT}, activity.id, $1, $2, $3, $4, $5, $6, users.id,
-          CASE WHEN users.id IS NOT NULL THEN activity.id END
+          CASE WHEN users.id IS NOT NULL THEN activity.id END, $8::integer, $9::integer, activity.id
         FROM next_activity AS activity LEFT JOIN relay_users AS users ON users.id = $7
         ON CONFLICT (slot) DO UPDATE SET
           id = excluded.id, occurred_at = excluded.occurred_at, event = excluded.event,
           result = excluded.result, warning = excluded.warning, status = excluded.status,
           duration_ms = excluded.duration_ms, account_id = excluded.account_id,
-          account_activity_id = excluded.account_activity_id
+          account_activity_id = excluded.account_activity_id, messages_returned = excluded.messages_returned,
+          images_returned = excluded.images_returned, usage_activity_id = excluded.usage_activity_id
         WHERE relay_activity.id < excluded.id
-      `, [time, event, result, warning, status, durationMs, accountId]);
+      `, [time, event, result, warning, status, durationMs, accountId, messagesReturned, imagesReturned]);
     },
     async listActivity() {
-      // A writer from an older allocation can reuse a slot without updating its attribution.
+      // A writer from an older allocation can reuse a slot without updating its attribution or counts.
       const { rows } = await pool.query(`
         SELECT activity.occurred_at AS time, activity.event, activity.result, activity.warning,
-          activity.status, activity.duration_ms AS "durationMs", users.email
+          activity.status, activity.duration_ms AS "durationMs", users.email,
+          CASE WHEN activity.id = activity.usage_activity_id THEN activity.messages_returned END AS "messagesReturned",
+          CASE WHEN activity.id = activity.usage_activity_id THEN activity.images_returned END AS "imagesReturned"
         FROM relay_activity AS activity LEFT JOIN relay_users AS users
           ON users.id = activity.account_id AND activity.id = activity.account_activity_id
         ORDER BY activity.occurred_at DESC, activity.id DESC LIMIT ${ACTIVITY_LIMIT}

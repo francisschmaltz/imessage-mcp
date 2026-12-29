@@ -98,6 +98,91 @@ test('admin page lists users, escapes values, and keeps stored tokens out of HTM
   assert.ok(!html.includes(backendToken));
 });
 
+test('admin attachment links show expiry, ownership and available actions without exposing credentials', async t => {
+  const id = '1'.repeat(64);
+  const next = '2'.repeat(64);
+  const expiresAt = new Date(Date.now() + 12 * 86_400_000);
+  const link = {
+    id, email: 'first&second@example.net', attachmentId: 42, size: 310_000_000,
+    expiresAt, maxExpiresAt: new Date(expiresAt.getTime() + 90 * 86_400_000), active: true,
+    url: 'https://relay.example.net/a/fixture?key=synthetic-secret-key',
+    keyHash: 'synthetic-secret-hash',
+  };
+  const pages = [];
+  const { endpoint } = await fixture(t, [], {
+    listAttachmentLinks({ before }) {
+      pages.push(before);
+      if (before) return { links: [{ ...link, maxExpiresAt: expiresAt }] };
+      return { links: [link], next };
+    },
+  });
+  const first = await fetch(`${endpoint}?tab=attachments`);
+  assert.equal(first.status, 200);
+  assert.equal(first.headers.get('cache-control'), 'no-store');
+  const html = await first.text();
+  assert.match(html, /tab=attachments" aria-current="page">Attachments/);
+  assert.match(html, /first&amp;second@example\.net/);
+  assert.match(html, /Attachment 42 · 310 MB/);
+  assert.match(html, /12 days left/);
+  assert.ok(html.includes(`datetime="${expiresAt.toISOString()}"`));
+  assert.ok(html.includes(`name="attachmentLinkId" value="${id}"`));
+  assert.ok(html.includes(`name="csrf" value="${csrf}"`));
+  assert.match(html, /value="extend-attachment">Extend 90 days/);
+  assert.match(html, /value="revoke-attachment">Revoke/);
+  assert.ok(html.includes(`tab=attachments&amp;before=${next}`));
+  assert.doesNotMatch(html, /synthetic-secret|\/a\/fixture/);
+
+  const second = await fetch(`${endpoint}?tab=attachments&before=${next}`);
+  const later = await second.text();
+  assert.match(later, /180-day limit reached/);
+  assert.match(later, /value="extend-attachment" disabled/);
+  assert.match(later, /tab=attachments">First page/);
+  assert.deepEqual(pages, [undefined, next]);
+});
+
+test('attachment admin actions require a valid form and preserve safe redirects and errors', async t => {
+  const id = 'a'.repeat(64);
+  const attempts = [];
+  let extension = 'extended';
+  const { endpoint, entries } = await fixture(t, [], {
+    listAttachmentLinks: () => ({ links: [] }),
+    extendAttachmentLink(linkId) {
+      attempts.push(['extend', linkId]);
+      return extension;
+    },
+    revokeAttachmentLink(linkId) {
+      attempts.push(['revoke', linkId]);
+      return true;
+    },
+  });
+  const submit = (action, fields = {}) => fetch(`${endpoint}?tab=attachments`, {
+    method: 'POST', redirect: 'manual',
+    body: new URLSearchParams({ csrf, attachmentLinkId: id, action, ...fields }),
+  });
+  assert.equal((await submit('revoke-attachment', { csrf: 'wrong-csrf' })).status, 403);
+  assert.equal((await submit('extend-attachment', { attachmentLinkId: 'synthetic-invalid-key' })).status, 400);
+  assert.equal((await submit('edit')).status, 400);
+  assert.deepEqual(attempts, []);
+
+  const extended = await submit('extend-attachment');
+  assert.equal(extended.status, 303);
+  assert.equal(extended.headers.get('location'), '/admin?tab=attachments&changed=extended');
+  extension = 'at_limit';
+  const capped = await submit('extend-attachment');
+  assert.equal(capped.status, 409);
+  assert.match(await capped.text(), /This link has reached its 180-day limit\./);
+  extension = 'unavailable';
+  assert.equal((await submit('extend-attachment')).status, 404);
+
+  const revoked = await submit('revoke-attachment');
+  assert.equal(revoked.status, 303);
+  assert.equal(revoked.headers.get('location'), '/admin?tab=attachments&changed=revoked');
+  assert.deepEqual(attempts, [
+    ['extend', id], ['extend', id], ['extend', id], ['revoke', id],
+  ]);
+  assert.doesNotMatch(JSON.stringify(entries), /wrong-csrf|synthetic-invalid-key|a{64}/);
+});
+
 test('admin adds an unassigned user and can link, edit, rotate, move, or remove their backend', async (t) => {
   const { saved, submit, users, checked } = await fixture(t);
   const invitation = await submit({ email: '  User@Example.NET  ' });

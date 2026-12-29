@@ -191,6 +191,67 @@ function record(overrides: Partial<{ filename: string | null; mime_type: string 
 // ---- tests ------------------------------------------------------------
 
 describe("private attachment downloads", () => {
+  it.each([
+    ["photo.bmp", null, "image/bmp"],
+    ["icon.ico", null, "image/vnd.microsoft.icon"],
+    ["recording", " AUDIO/X-M4A ; codecs=mp4a.40.2 ", "audio/mp4"],
+    ["recording.opus", null, "audio/ogg"],
+    ["recording.aac", null, "audio/aac"],
+    ["recording.aiff", null, "audio/aiff"],
+    ["recording.flac", null, "audio/flac"],
+    ["recording.amr", null, "audio/amr"],
+    ["Audio Message", "audio/x-caf; codecs=opus", "audio/x-caf"],
+  ])("serves %s with MIME %s normalized to %s", async (name, declared, mimeType) => {
+    const filename = path.join(attachmentsRoot, name);
+    await writeFile(filename, Buffer.alloc(0));
+    const result = await openAttachmentDownload(record({ filename, mime_type: declared }), "original", { home });
+    expect(result).toMatchObject({ kind: "download", mimeType });
+  });
+
+  it.skipIf(process.platform !== "darwin")("makes a PCM WAV from an extensionless CAF without modifying the original", async () => {
+    const source = path.join(home, "silence.wav");
+    const filename = path.join(attachmentsRoot, "Audio Message");
+    const samples = 1600;
+    const wave = Buffer.alloc(44 + samples * 2);
+    wave.write("RIFF", 0);
+    wave.writeUInt32LE(wave.length - 8, 4);
+    wave.write("WAVEfmt ", 8);
+    wave.writeUInt32LE(16, 16); // PCM format chunk size
+    wave.writeUInt16LE(1, 20); // PCM
+    wave.writeUInt16LE(1, 22); // mono
+    wave.writeUInt32LE(8000, 24);
+    wave.writeUInt32LE(16000, 28);
+    wave.writeUInt16LE(2, 32);
+    wave.writeUInt16LE(16, 34);
+    wave.write("data", 36);
+    wave.writeUInt32LE(samples * 2, 40);
+    await writeFile(source, wave);
+    await execFileAsync("/usr/bin/afconvert", ["-f", "caff", "-d", "LEI16", source, filename]);
+    const before = await readFile(filename);
+    const attachment = record({ filename, uti: "com.apple.coreaudio-format" });
+    const original = await openAttachmentDownload(attachment, "original", { home });
+    expect(original).toMatchObject({ kind: "download", mimeType: "audio/x-caf", filename: "Audio Message.caf" });
+    if (original.kind !== "download" || Buffer.isBuffer(original.body)) throw new Error("expected the original file stream");
+    const chunks: Buffer[] = [];
+    for await (const chunk of original.body) chunks.push(chunk);
+    expect(Buffer.concat(chunks)).toEqual(before);
+    const preview = await openAttachmentDownload(attachment, "audio-preview", { home, tempRoot });
+    expect(preview).toMatchObject({ kind: "download", mimeType: "audio/wav", filename: "Audio Message.wav" });
+    if (preview.kind !== "download" || !Buffer.isBuffer(preview.body)) throw new Error("expected a WAV preview");
+    expect(preview.body.toString("ascii", 0, 4)).toBe("RIFF");
+    expect(preview.body.toString("ascii", 8, 12)).toBe("WAVE");
+    expect(await readFile(filename)).toEqual(before);
+    expect(await readdir(tempRoot)).toEqual([]);
+  });
+
+  it.skipIf(process.platform !== "darwin")("drops temp files when a CAF cannot be converted", async () => {
+    const filename = path.join(attachmentsRoot, "invalid.caf");
+    await writeFile(filename, "invalid CAF bytes");
+    const result = await openAttachmentDownload(record({ filename }), "audio-preview", { home, tempRoot });
+    expect(result).toEqual({ kind: "metadata", reason: "conversion_failed" });
+    expect(await readdir(tempRoot)).toEqual([]);
+  });
+
   it.skipIf(!sipsAvailable)("builds a JPEG preview from a confined image and clears temporary copies", async () => {
     const filename = path.join(attachmentsRoot, "photo.png");
     await writeFile(filename, makeSmallPng());

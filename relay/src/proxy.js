@@ -1,6 +1,7 @@
 import { request as requestHttp } from "node:http";
 import { request as requestHttps } from "node:https";
 import { pipeline } from "node:stream/promises";
+import { audioExtensions, audioRequiringPreview, MAX_TRANSCRIPTION_AUDIO_BYTES, requestTranscription } from "./transcription.js";
 
 export const ATTACHMENT_PATH = "/mcp/attachment";
 export const ATTACHMENT_LINK_PATH = "/mcp/attachment-link";
@@ -9,17 +10,25 @@ const MAX_REQUEST_BYTES = 256 * 1024;
 const MAX_RESPONSE_BYTES = 4 * 1024 * 1024;
 const MAX_ATTACHMENT_REQUEST_BYTES = 1_024;
 const ATTACHMENT_LIMIT_BYTES = 150_000_000;
+const AUDIO_PREVIEW_LIMIT_BYTES = 32 * 1024 * 1024;
 const DOWNLOAD_LIMIT_BYTES = 5_000_000_000;
 const BODY_TIMEOUT_MS = 5_000;
 const BACKEND_TIMEOUT_MS = 95_000;
+const TRANSCRIPT_TIMEOUT_MS = 60_000;
 const MCP_HEADERS = ["accept", "mcp-protocol-version", "mcp-method", "mcp-name"];
 const attachmentErrors = new Map([
-  ["invalid_attachment_request", [400, "The attachment request must identify one attachment and request its original or preview."]],
+  ["invalid_attachment_request", [400, "The attachment request must identify one attachment and select original, preview, audio-preview, or transcript."]],
   ["full_privacy_required", [403, "The assigned Mac requires full privacy mode to return attachment files."]],
   ["attachment_source_not_live", [403, "The assigned Mac is serving a database copy. Attachment files require the live Messages archive."]],
   ["attachment_not_found", [404, "The Mac has no matching attachment in its Messages archive."]],
   ["attachment_not_downloaded", [404, "The Mac does not have the attachment file locally. Download it in Messages and retry."]],
   ["attachment_preview_unavailable", [415, "The Mac could not create a preview of this attachment."]],
+]);
+const transcriptionErrors = new Map([
+  ["transcription_too_large", [413, "The audio exceeds the transcription size limit."]],
+  ["transcription_unsupported", [415, "The attachment is not supported for audio transcription."]],
+  ["transcription_failed", [502, "The transcription provider did not return a usable transcript."]],
+  ["transcription_disabled", [503, "Audio transcription is disabled on the relay."]],
 ]);
 
 const REQUEST_ERRORS = {
@@ -152,6 +161,66 @@ function mcpProblem(body) {
   return undefined;
 }
 
+function isMessage(row) {
+  return Number.isSafeInteger(row?.message_id) && row.message_id > 0;
+}
+
+function countMessages(rows, isReturnedMessage = isMessage) {
+  if (!Array.isArray(rows)) return 0;
+  return rows.reduce((count, row) => count + Number(isReturnedMessage(row)), 0);
+}
+
+function returnedToolMessages(tool, data) {
+  switch (tool) {
+    case "list_conversations":
+      return countMessages(data.conversations, row => isMessage(row?.latest_message));
+    case "get_conversation":
+      return countMessages(data.events, row => isMessage(row) && row.event_type === "message");
+    case "list_unread_messages":
+      return countMessages(data.messages);
+    case "search_messages":
+      return countMessages(data.results);
+    case "search_messages_semantic":
+      if (!Array.isArray(data.results)) return 0;
+      return data.results.reduce((count, row) =>
+        count + countMessages(row?.matched_messages) + countMessages(row?.context), 0);
+    case "sync_messages":
+      return countMessages(data.changes, row => isMessage(row) && (
+        row.change_type === "message_created" || row.change_type === "message_edited"
+      ));
+    default:
+      return 0;
+  }
+}
+
+function messagesReturned(requestBody, decodedReply) {
+  if (!decodedReply) return 0;
+  let request;
+  try {
+    request = JSON.parse(requestBody.toString("utf8"));
+  } catch {
+    return 0;
+  }
+  const tools = new Map();
+  for (const call of Array.isArray(request) ? request : [request]) {
+    if (call?.jsonrpc === "2.0" && call.method === "tools/call" &&
+        (typeof call.id === "number" || typeof call.id === "string")) {
+      tools.set(call.id, call.params?.name);
+    }
+  }
+  let count = 0;
+  for (const reply of Array.isArray(decodedReply) ? decodedReply : [decodedReply]) {
+    const tool = tools.get(reply?.id);
+    if (!tool || reply.jsonrpc !== "2.0" || reply.error || reply.result?.isError === true) continue;
+    const data = reply.result?.structuredContent?.data;
+    if (!data) continue;
+    // The aggregate projection has summary counts, which are not returned message rows.
+    count += returnedToolMessages(tool, data);
+    tools.delete(reply.id);
+  }
+  return count;
+}
+
 function readRequest(req, maxBytes = MAX_REQUEST_BYTES) {
   return new Promise((resolve) => {
     if (req.destroyed) {
@@ -264,7 +333,7 @@ function attachmentSelection(body, link) {
     const { attachment_id, variant } = JSON.parse(body.toString("utf8"));
     if (!Number.isSafeInteger(attachment_id) || attachment_id <= 0) return;
     if (link) return { attachment_id, variant: "inspect" };
-    if (variant === "original" || variant === "preview") return { attachment_id, variant };
+    if (["original", "preview", "audio-preview", "transcript"].includes(variant)) return { attachment_id, variant };
   } catch {
     return undefined;
   }
@@ -300,6 +369,64 @@ async function attachmentBackendError(upstream, res, diagnose, direct) {
   return errorResponse(res, 502, problem === "backend_auth_rejected" ? "upstream_auth_failed" : "upstream_error");
 }
 
+function fetchAttachment(backend, path, selection, signal, warn, range) {
+  const body = Buffer.from(JSON.stringify(selection));
+  return requestBackend(new URL(path, backend.url), {
+    authorization: `Bearer ${backend.token}`,
+    "content-type": "application/json",
+    "accept-encoding": "identity",
+    "content-length": String(body.length),
+    ...(range ? { range } : {}),
+  }, body, signal, warn);
+}
+
+async function sendTranscript(res, backend, attachmentId, config, signal, warn, diagnose) {
+  const fail = code => {
+    const [status, reason] = transcriptionErrors.get(code);
+    diagnose({ code, reason });
+    return errorResponse(res, status, code);
+  };
+  if (!config) return fail("transcription_disabled");
+  let audio;
+  try {
+    audio = await fetchAttachment(backend, ATTACHMENT_PATH, { attachment_id: attachmentId, variant: "original" }, signal, warn);
+    if (audio.statusCode === 413) return fail("transcription_too_large");
+    if (audio.statusCode !== 200) return await attachmentBackendError(audio, res, diagnose, false);
+    if (Number(audio.headers["content-length"]) > MAX_TRANSCRIPTION_AUDIO_BYTES) return fail("transcription_too_large");
+    let mime = audio.headers["content-type"];
+    if (audioRequiringPreview.has(mime)) {
+      audio.destroy();
+      audio = await fetchAttachment(backend, ATTACHMENT_PATH, { attachment_id: attachmentId, variant: "audio-preview" }, signal, warn);
+      if (audio.statusCode === 415) return fail("transcription_unsupported");
+      if (audio.statusCode === 413) return fail("transcription_too_large");
+      if (audio.statusCode !== 200) return await attachmentBackendError(audio, res, diagnose, false);
+      mime = audio.headers["content-type"];
+      if (mime !== "audio/wav") return fail("transcription_unsupported");
+    }
+    if (!audioExtensions.has(mime)) return fail("transcription_unsupported");
+    const declared = audio.headers["content-length"];
+    const length = Number(declared);
+    if (length > MAX_TRANSCRIPTION_AUDIO_BYTES) return fail("transcription_too_large");
+    if (!/^\d{1,10}$/.test(declared ?? "") || !length ||
+        (audio.headers["content-encoding"] ?? "identity").toLowerCase() !== "identity") {
+      return fail("transcription_unsupported");
+    }
+    const text = await requestTranscription(config, audio, mime, length, signal);
+    if (!text) return fail("transcription_failed");
+    const body = JSON.stringify({ text });
+    res.writeHead(200, {
+      "cache-control": "private, no-store",
+      "x-content-type-options": "nosniff",
+      "content-type": "application/json",
+      "content-length": String(Buffer.byteLength(body)),
+    });
+    res.end(body);
+    return "ok";
+  } finally {
+    audio?.destroy();
+  }
+}
+
 async function readAttachmentSelection(req, res, diagnose, link) {
   const reject = (code, diagnostic = backendDiagnostic(code)) => {
     diagnose(diagnostic);
@@ -333,7 +460,7 @@ async function readAttachmentSelection(req, res, diagnose, link) {
   return { selection };
 }
 
-async function requestAttachment(req, res, backend, selection, warn, diagnose, { direct = false, issueLink } = {}) {
+async function requestAttachment(req, res, backend, selection, warn, diagnose, { direct = false, issueLink, reportUsage, transcription } = {}) {
   if (res.destroyed) {
     diagnose(backendDiagnostic("client_disconnected"));
     return "client_disconnected";
@@ -345,21 +472,16 @@ async function requestAttachment(req, res, backend, selection, warn, diagnose, {
   res.once("close", onClose);
   const deadline = new AbortController();
   const onTimeout = () => deadline.abort();
-  const timer = setTimeout(onTimeout, BACKEND_TIMEOUT_MS);
+  const transcript = selection.variant === "transcript";
+  const timer = setTimeout(onTimeout, transcript ? TRANSCRIPT_TIMEOUT_MS : BACKEND_TIMEOUT_MS);
   timer.unref();
   const signal = AbortSignal.any([deadline.signal, disconnected.signal]);
   const range = direct ? req.headers.range : undefined;
   let status;
   try {
-    const body = Buffer.from(JSON.stringify(selection));
+    if (transcript) return await sendTranscript(res, backend, selection.attachment_id, transcription, signal, warn, diagnose);
     const path = direct || issueLink ? ATTACHMENT_STREAM_PATH : ATTACHMENT_PATH;
-    const upstream = await requestBackend(new URL(path, backend.url), {
-      authorization: `Bearer ${backend.token}`,
-      "content-type": "application/json",
-      "accept-encoding": "identity",
-      "content-length": String(body.length),
-      ...(range ? { range } : {}),
-    }, body, signal, warn);
+    const upstream = await fetchAttachment(backend, path, selection, signal, warn, range);
     status = upstream.statusCode;
     if (direct && status === 416) {
       const unsatisfiedRange = /^bytes \*\/(\d{1,10})$/.exec(upstream.headers["content-range"] ?? "");
@@ -390,7 +512,7 @@ async function requestAttachment(req, res, backend, selection, warn, diagnose, {
         return errorResponse(res, 502, "upstream_invalid_response");
       }
       clearTimeout(timer);
-      return issueLink(selection.attachment_id, reference);
+      return issueLink(selection.attachment_id, reference, size);
     }
 
     const declaredLength = upstream.headers["content-length"];
@@ -404,11 +526,19 @@ async function requestAttachment(req, res, backend, selection, warn, diagnose, {
       upstream.destroy();
       return attachmentTooLarge(res, diagnose, direct, status);
     }
+    const audioPreview = selection.variant === "audio-preview";
+    if (audioPreview && length > AUDIO_PREVIEW_LIMIT_BYTES) {
+      upstream.destroy();
+      const code = "attachment_too_large";
+      diagnose({ code, upstreamStatus: status, reason: "The WAV preview exceeds the 32 MiB limit." });
+      return errorResponse(res, 413, code);
+    }
     const contentType = upstream.headers["content-type"];
     const disposition = upstream.headers["content-disposition"];
     if (!/^\d{1,10}$/.test(declaredLength ?? "") || rangeInvalid || !/^[\w.+-]+\/[\w.+-]+$/.test(contentType ?? "") ||
         (upstream.headers["content-encoding"] ?? "identity").toLowerCase() !== "identity" ||
         (selection.variant === "preview" && contentType !== "image/jpeg") ||
+        (audioPreview && contentType !== "audio/wav") ||
         !/^attachment(?:;|$)/i.test(disposition ?? "") || disposition.length > 1_024) {
       upstream.destroy();
       diagnose({ code: "attachment_response_invalid", upstreamStatus: status,
@@ -439,6 +569,7 @@ async function requestAttachment(req, res, backend, selection, warn, diagnose, {
       }
       if (received !== length) throw new Error("Incomplete attachment");
     }, res, { signal });
+    if (status === 200 && length > 0 && /^image\//i.test(contentType)) reportUsage?.({ imagesReturned: 1 });
     return "ok";
   } catch (error) {
     if (deadline.signal.aborted) {
@@ -461,9 +592,9 @@ async function requestAttachment(req, res, backend, selection, warn, diagnose, {
   }
 }
 
-export async function proxyAttachment(req, res, backend, warn = () => {}, diagnose = () => {}) {
+export async function proxyAttachment(req, res, backend, warn = () => {}, diagnose = () => {}, reportUsage, transcription) {
   const { selection, result } = await readAttachmentSelection(req, res, diagnose, false);
-  return result ?? requestAttachment(req, res, backend, selection, warn, diagnose);
+  return result ?? requestAttachment(req, res, backend, selection, warn, diagnose, { reportUsage, transcription });
 }
 
 export async function proxyAttachmentLink(req, res, backend, warn, diagnose, issueLink) {
@@ -471,9 +602,9 @@ export async function proxyAttachmentLink(req, res, backend, warn, diagnose, iss
   return result ?? requestAttachment(req, res, backend, selection, warn, diagnose, { issueLink });
 }
 
-export function proxyAttachmentDownload(req, res, backend, attachmentId, reference, warn, diagnose) {
+export function proxyAttachmentDownload(req, res, backend, attachmentId, reference, warn, diagnose, reportUsage) {
   const selection = { attachment_id: attachmentId, variant: "original", reference };
-  return requestAttachment(req, res, backend, selection, warn, diagnose, { direct: true });
+  return requestAttachment(req, res, backend, selection, warn, diagnose, { direct: true, reportUsage });
 }
 
 /**
@@ -483,8 +614,9 @@ export function proxyAttachmentDownload(req, res, backend, attachmentId, referen
  * upstream_unavailable, or upstream_timeout. Log codes contain no wire values.
  * warn receives only backend_http or backend_untrusted_certificate.
  * diagnose receives a fixed explanation and, when known, the upstream HTTP status.
+ * reportUsage emits a count of returned message records without recording their data.
  */
-export async function proxyMcp(req, res, backend, warn = () => {}, diagnose = () => {}) {
+export async function proxyMcp(req, res, backend, warn = () => {}, diagnose = () => {}, reportUsage) {
   if (req.method !== "POST") {
     diagnose(backendDiagnostic("method_not_allowed"));
     return rejectRequest(req, res, "method_not_allowed");
@@ -565,6 +697,10 @@ export async function proxyMcp(req, res, backend, warn = () => {}, diagnose = ()
     }
     res.writeHead(status, responseHeaders);
     res.end(response.body);
+    if (status >= 200 && status < 300 && reportUsage) {
+      const count = messagesReturned(request.body, response.decoded);
+      if (count > 0) reportUsage({ messagesReturned: count });
+    }
     if (status >= 200 && status < 300 && !response.problem) return "ok";
     diagnose(backendDiagnostic(response.problem ?? backendHttpProblem(status), status));
     return "upstream_error";

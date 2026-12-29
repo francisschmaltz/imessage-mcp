@@ -26,10 +26,14 @@ const results = new Map([
 const warnings = new Set(["backend_http", "backend_untrusted_certificate"]);
 const accountIdPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 
-function activityEntry({ event, result, warning, status, durationMs, accountId }) {
+function activityEntry({ event, result, warning, status, durationMs, accountId, messagesReturned, imagesReturned }) {
   if (!results.get(event)?.has(result)) return undefined;
   const request = event === "mcp_request" || results.get(event) === attachmentResults;
   const hasAccountId = typeof accountId === "string" && accountId.length === 36 && accountIdPattern.test(accountId);
+  const validMessageCount = event === "mcp_request" && status >= 200 && status < 300 &&
+    Number.isInteger(messagesReturned) && messagesReturned > 0 && messagesReturned <= 2_147_483_647;
+  const deliveredImage = (event === "attachment_request" || event === "attachment_download") &&
+    result === "ok" && status === 200 && imagesReturned === 1;
   return {
     time: new Date(),
     event,
@@ -38,6 +42,8 @@ function activityEntry({ event, result, warning, status, durationMs, accountId }
     warning: request && warnings.has(warning) ? warning : null,
     status: request && result !== "client_disconnected" && Number.isInteger(status) && status >= 100 && status <= 599 ? status : null,
     durationMs: request && Number.isInteger(durationMs) && durationMs >= 0 && durationMs <= 2_147_483_647 ? durationMs : null,
+    messagesReturned: validMessageCount ? messagesReturned : null,
+    imagesReturned: deliveredImage ? imagesReturned : null,
   };
 }
 

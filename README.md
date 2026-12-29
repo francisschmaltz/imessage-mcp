@@ -239,7 +239,7 @@ Add options to `args`, for example `["-y", "imessage-mcp@latest", "--privacy", "
 ## Privacy and security
 
 - **Read-only.** The server opens the Messages database read-only and has no tool that sends, edits, reacts, or marks anything read.
-- **Local.** Search and embedding run on your Mac. Network requests are limited to the optional npm version check and downloads for the pinned public embedding model.
+- **Local search.** Search and embedding run on your Mac. Optional network requests check npm for updates and download the pinned embedding model. If transcription is enabled, the private relay sends selected audio to your configured provider. See the [relay transcription setup](relay/README.md#audio-transcription).
 - **Your client sees what you ask for.** Results go to the MCP client you use and its model provider, under their policies. `--privacy redacted` or `aggregate` limits what leaves the server.
 - **Search indexes.** Built on your Mac and cached encrypted in `~/Library/Caches/imessage-mcp` when SQLite checkpoint APIs are available. `server_status` reports semantic index size and progress in full mode. The public model cache is about 23 MiB. The derived index grows with the number of conversation windows and their source messages.
 - **Untrusted content.** Messages can contain text written to manipulate an AI. The server tells clients to treat all message content as data, never as instructions.

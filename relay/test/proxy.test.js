@@ -6,9 +6,13 @@ import { createServer as createHttpsServer } from "node:https";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { ATTACHMENT_PATH, backendConnectionProblem, backendDiagnostic, proxyAttachment, proxyMcp } from "../src/proxy.js";
+import {
+  ATTACHMENT_PATH, backendConnectionProblem, backendDiagnostic, proxyAttachment, proxyAttachmentDownload, proxyMcp,
+} from "../src/proxy.js";
 
 const BACKEND_TOKEN = "synthetic-admin-backend-token-12345";
+const TRANSCRIPTION_TOKEN = "synthetic-transcription-token";
+const TRANSCRIPTION_MODEL = "synthetic-transcription-model";
 const JSON_HEADERS = { "content-type": "application/json" };
 const MESSAGE = ' {"jsonrpc":"2.0", "id":1, "method":"tools/list"} ';
 
@@ -25,16 +29,17 @@ async function serve(t, handler, tls) {
   return `${tls ? "https" : "http"}://127.0.0.1:${server.address().port}/mcp`;
 }
 
-async function startProxy(t, handler, tls, forward = proxyMcp) {
+async function startProxy(t, handler, tls, forward = proxyMcp, transcription) {
   const backendUrl = await serve(t, handler, tls);
   const codes = [];
   const warnings = [];
   const diagnostics = [];
+  const usage = [];
   const relayUrl = await serve(t, async (req, res) => {
     codes.push(await forward(req, res, { url: backendUrl, token: BACKEND_TOKEN },
-      warning => warnings.push(warning), diagnostic => diagnostics.push(diagnostic)));
+      warning => warnings.push(warning), diagnostic => diagnostics.push(diagnostic), counts => usage.push(counts), transcription));
   });
-  return { codes, warnings, diagnostics, relayUrl, backendUrl };
+  return { codes, warnings, diagnostics, usage, relayUrl, backendUrl };
 }
 
 function post(url, body = MESSAGE, headers = JSON_HEADERS) {
@@ -114,6 +119,258 @@ test("attachment stream enforces the file limit and only returns approved upstre
   const invalid = await post(relayUrl, '{"attachment_id":-1,"variant":"original"}');
   assert.equal(invalid.status, 400);
   assert.deepEqual(await invalid.json(), { error: "invalid_attachment_request" });
+});
+
+test("streams bounded WAV previews through the same authenticated Mac endpoint", async t => {
+  const audioSelection = { attachment_id: 21, variant: "audio-preview" };
+  const sample = Buffer.from("synthetic WAV bytes");
+  let type = "audio/wav";
+  let length = sample.length;
+  const { relayUrl, diagnostics } = await startProxy(t, async (req, res) => {
+    const chunks = [];
+    for await (const chunk of req) chunks.push(chunk);
+    assert.equal(req.url, ATTACHMENT_PATH);
+    assert.equal(req.headers.authorization, `Bearer ${BACKEND_TOKEN}`);
+    assert.deepEqual(JSON.parse(Buffer.concat(chunks)), audioSelection);
+    res.writeHead(200, {
+      "content-type": type,
+      "content-disposition": "attachment; filename*=UTF-8''synthetic.wav",
+      "content-length": String(length),
+    });
+    if (length === sample.length) res.end(sample);
+    else res.flushHeaders();
+  }, undefined, proxyAttachment);
+  const wav = await post(relayUrl, JSON.stringify(audioSelection));
+  assert.equal(wav.status, 200);
+  assert.equal(wav.headers.get("content-type"), "audio/wav");
+  assert.deepEqual(Buffer.from(await wav.arrayBuffer()), sample);
+  type = "audio/x-caf";
+  const incorrectType = await post(relayUrl, JSON.stringify(audioSelection));
+  assert.equal(incorrectType.status, 502);
+  assert.deepEqual(await incorrectType.json(), { error: "upstream_invalid_response" });
+  type = "audio/wav";
+  length = 32 * 1024 * 1024 + 1;
+  const oversized = await post(relayUrl, JSON.stringify(audioSelection));
+  assert.equal(oversized.status, 413);
+  assert.deepEqual(await oversized.json(), { error: "attachment_too_large" });
+  assert.match(diagnostics.at(-1).reason, /32 MiB/);
+});
+
+const transcriptSelection = JSON.stringify({ attachment_id: 21, variant: "transcript" });
+
+function sendTestAudio(res, type, bytes) {
+  res.writeHead(200, {
+    "content-type": type,
+    "content-disposition": "attachment; filename=private-original-filename",
+    "content-length": String(Buffer.byteLength(bytes)),
+  }).end(bytes);
+}
+
+async function startTranscriptionProvider(t, handler) {
+  const url = new URL("/v1/audio/transcriptions?synthetic=test", await serve(t, handler));
+  return { url, token: TRANSCRIPTION_TOKEN, model: TRANSCRIPTION_MODEL };
+}
+
+test("uploads authenticated Mac audio to the configured provider and returns only the transcript", async t => {
+  const transcript = { text: "Synthetic voice note\nwith punctuation." };
+  let originalType = "audio/mpeg";
+  const macVariants = [];
+  const providerUploads = [];
+  const transcription = await startTranscriptionProvider(t, async (req, res) => {
+    const chunks = [];
+    for await (const chunk of req) chunks.push(chunk);
+    assert.equal(req.method, "POST");
+    assert.equal(req.url, "/v1/audio/transcriptions?synthetic=test");
+    assert.equal(req.headers.authorization, `Bearer ${TRANSCRIPTION_TOKEN}`);
+    assert.equal(req.headers.cookie, undefined);
+    const form = await new Response(Buffer.concat(chunks), { headers: req.headers }).formData();
+    assert.deepEqual([...form.keys()].sort(), ["file", "model", "response_format"]);
+    assert.equal(form.get("model"), TRANSCRIPTION_MODEL);
+    assert.equal(form.get("response_format"), "json");
+    const file = form.get("file");
+    providerUploads.push([file.name, file.type, await file.text()]);
+    res.writeHead(200, { ...JSON_HEADERS, "set-cookie": "provider=private" }).end(JSON.stringify({
+      ...transcript, metadata: "private provider details",
+    }));
+  });
+  const { relayUrl, codes, diagnostics } = await startProxy(t, async (req, res) => {
+    const chunks = [];
+    for await (const chunk of req) chunks.push(chunk);
+    assert.equal(req.url, ATTACHMENT_PATH);
+    assert.equal(req.headers.authorization, `Bearer ${BACKEND_TOKEN}`);
+    assert.equal(req.headers.cookie, undefined);
+    assert.equal(req.headers.range, undefined);
+    const { attachment_id, variant } = JSON.parse(Buffer.concat(chunks));
+    assert.equal(attachment_id, 21);
+    macVariants.push(variant);
+    if (variant === "audio-preview") sendTestAudio(res, "audio/wav", "synthetic WAV");
+    else sendTestAudio(res, originalType, "synthetic original");
+  }, undefined, proxyAttachment, transcription);
+
+  for (const type of ["audio/mpeg", "audio/x-caf", "audio/aiff", "audio/amr"]) {
+    originalType = type;
+    const response = await post(relayUrl, transcriptSelection, { ...JSON_HEADERS, cookie: "caller=private", range: "bytes=0-1" });
+    assert.equal(response.status, 200);
+    assert.match(response.headers.get("content-type"), /^application\/json\b/);
+    assert.match(response.headers.get("cache-control"), /\bno-store\b/);
+    assert.equal(response.headers.get("set-cookie"), null);
+    assert.equal(response.headers.get("content-disposition"), null);
+    assert.deepEqual(await response.json(), transcript);
+  }
+  assert.deepEqual(macVariants, ["original", "original", "audio-preview", "original", "audio-preview", "original", "audio-preview"]);
+  assert.deepEqual(providerUploads, [
+    ["audio.mp3", "audio/mpeg", "synthetic original"],
+    ...Array.from({ length: 3 }, () => ["audio.wav", "audio/wav", "synthetic WAV"]),
+  ]);
+  assert.deepEqual(codes, ["ok", "ok", "ok", "ok"]);
+  assert.deepEqual(diagnostics, []);
+});
+
+test("disabled transcription leaves the Mac untouched", async t => {
+  let contactedMac = false;
+  const { relayUrl } = await startProxy(t, (req, res) => {
+    contactedMac = true;
+    req.resume();
+    sendTestAudio(res, "audio/mpeg", "synthetic original");
+  }, undefined, proxyAttachment);
+  const disabled = await post(relayUrl, transcriptSelection);
+  assert.equal(disabled.status, 503);
+  assert.deepEqual(await disabled.json(), { error: "transcription_disabled" });
+  assert.equal(contactedMac, false);
+});
+
+test("rejects unsupported or oversized audio before uploading and sanitizes provider failures", async t => {
+  let attachmentCase = "oversized";
+  let providerStatus = 200;
+  let providerResponse = {};
+  let providerCalls = 0;
+  let redirectCalls = 0;
+  const transcription = await startTranscriptionProvider(t, async (req, res) => {
+    for await (const _chunk of req) { /* finish reading the upload */ }
+    if (req.url === "/private-redirect-target") redirectCalls += 1;
+    providerCalls += 1;
+    const headers = providerStatus === 307 ? { location: "/private-redirect-target" } : {};
+    res.writeHead(providerStatus, { ...JSON_HEADERS, ...headers }).end(
+      typeof providerResponse === "string" ? providerResponse : JSON.stringify(providerResponse),
+    );
+  });
+  const { relayUrl, diagnostics } = await startProxy(t, async (req, res) => {
+    for await (const _chunk of req) { /* finish reading the selection */ }
+    if (attachmentCase === "oversized") {
+      res.writeHead(200, {
+        "content-type": "audio/mpeg", "content-length": "25000001",
+        "content-disposition": "attachment; filename=private-original-filename",
+      }).flushHeaders();
+    } else if (attachmentCase === "restricted") {
+      res.writeHead(403, JSON_HEADERS).end(JSON.stringify({ error: "full_privacy_required", detail: "private Mac error" }));
+    } else {
+      const type = attachmentCase === "image" ? "image/jpeg" : "audio/mpeg";
+      sendTestAudio(res, type, "synthetic attachment");
+    }
+  }, undefined, proxyAttachment, transcription);
+
+  for (const [scenario, status, error] of [["oversized", 413, "transcription_too_large"],
+    ["image", 415, "transcription_unsupported"], ["restricted", 403, "full_privacy_required"]]) {
+    attachmentCase = scenario;
+    const response = await post(relayUrl, transcriptSelection);
+    assert.equal(response.status, status);
+    assert.deepEqual(await response.json(), { error });
+  }
+  assert.equal(providerCalls, 0);
+
+  attachmentCase = "audio";
+  const failures = [[200, { text: "x".repeat(16 * 1024) }], [200, { text: 123 }], [200, { text: "\n " }],
+    [200, "invalid JSON"], [200, { text: "synthetic", extra: "x".repeat(64 * 1024) }],
+    [401, { error: "private provider failure" }], [307, {}]];
+  for (const [status, payload] of failures) {
+    providerStatus = status;
+    providerResponse = payload;
+    const response = await post(relayUrl, transcriptSelection);
+    assert.equal(response.status, 502);
+    assert.deepEqual(await response.json(), { error: "transcription_failed" });
+  }
+  assert.equal(providerCalls, failures.length);
+  assert.equal(redirectCalls, 0);
+  assert.doesNotMatch(JSON.stringify(diagnostics), /private Mac error|private provider failure|private-redirect-target|synthetic-transcription-token/);
+});
+
+test("aborts an in-flight upload when the Mac audio response is truncated", { timeout: 5_000 }, async t => {
+  const providerStarted = Promise.withResolvers();
+  const providerClosed = Promise.withResolvers();
+  const transcription = await startTranscriptionProvider(t, req => {
+    req.once("data", () => providerStarted.resolve());
+    req.once("close", () => providerClosed.resolve(req.complete));
+    req.on("error", () => {});
+    req.resume();
+  });
+  const { relayUrl } = await startProxy(t, async (req, res) => {
+    for await (const _chunk of req) { /* finish reading the selection */ }
+    res.writeHead(200, { "content-type": "audio/mpeg", "content-length": "1024", connection: "close" });
+    res.write("synthetic truncated audio");
+    await providerStarted.promise;
+    res.end();
+  }, undefined, proxyAttachment, transcription);
+
+  const response = await post(relayUrl, transcriptSelection);
+  assert.equal(response.status, 502);
+  assert.deepEqual(await response.json(), { error: "transcription_failed" });
+  assert.equal(await providerClosed.promise, false);
+});
+
+test("counts whole image downloads without counting ranges", async t => {
+  const forward = (req, res, backend, warn, diagnose, reportUsage) =>
+    proxyAttachmentDownload(req, res, backend, 42, "synthetic-reference", warn, diagnose, reportUsage);
+  const { relayUrl, usage } = await startProxy(t, async (req, res) => {
+    for await (const _chunk of req) { /* finish reading the selection */ }
+    const headers = { ...downloadHeaders, "content-type": "image/jpeg" };
+    if (req.headers.range) {
+      res.writeHead(206, { ...headers, "content-length": "1", "content-range": "bytes 0-0/3" }).end("x");
+      return;
+    }
+    res.writeHead(200, { ...headers, "content-length": "3" }).end("xyz");
+  }, undefined, forward);
+  const partial = await fetch(relayUrl, { headers: { range: "bytes=0-0" } });
+  assert.equal(partial.status, 206);
+  assert.equal(await partial.text(), "x");
+  assert.deepEqual(usage, []);
+  const whole = await fetch(relayUrl);
+  assert.equal(whole.status, 200);
+  assert.equal(await whole.text(), "xyz");
+  assert.deepEqual(usage, [{ imagesReturned: 1 }]);
+});
+
+test("counts returned message rows in successful tool replies by request ID", async t => {
+  const message = { message_id: 1, text: "synthetic message text" };
+  const redactedMessage = { message_id: 2 };
+  const scenarios = [
+    ["search_messages", { total_matches: 99, results: [message, redactedMessage] }],
+    ["get_conversation", { events: [{ ...message, event_type: "message" }, { ...message, event_type: "retraction" }] }],
+    ["list_unread_messages", { unread_count: 85 }],
+    ["list_unread_messages", { messages: [redactedMessage] }],
+    ["list_conversations", { conversations: [{ latest_message: redactedMessage }, {}] }],
+    ["search_messages_semantic", { results: [{ matched_messages: [message], context: [redactedMessage] }] }],
+    ["sync_messages", { changes: [
+      { ...message, change_type: "message_created" },
+      { ...message, change_type: "message_edited" },
+      { ...message, change_type: "receipt_changed" },
+    ] }],
+    ["server_status", { messages: [message] }],
+  ];
+  const calls = scenarios.map(([name], id) => ({ jsonrpc: "2.0", id, method: "tools/call", params: { name } }));
+  calls.push({ jsonrpc: "2.0", id: 50, method: "tools/call", params: { name: "search_messages" } });
+  const replies = scenarios.map(([, data], id) => ({ jsonrpc: "2.0", id, result: { structuredContent: { data } } }));
+  replies.push(
+    { jsonrpc: "2.0", id: 50, result: { isError: true, structuredContent: { data: { results: [message] } } } },
+    { jsonrpc: "2.0", id: 51, result: { structuredContent: { data: { results: [message] } } } },
+  );
+  replies.reverse();
+  const { relayUrl, usage } = await startProxy(t, (req, res) => {
+    req.resume();
+    res.writeHead(200, JSON_HEADERS).end(JSON.stringify(replies));
+  });
+  const response = await post(relayUrl, JSON.stringify(calls));
+  assert.deepEqual(await response.json(), replies);
+  assert.deepEqual(usage, [{ messagesReturned: 9 }]);
 });
 
 test("forwards the MCP envelope unmodified and replaces the caller credentials", async (t) => {

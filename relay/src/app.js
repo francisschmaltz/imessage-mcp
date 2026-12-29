@@ -266,6 +266,7 @@ export function createRelay({ config, store, duo, checkHost, log = () => {} }) {
     let accountId;
     let warning;
     let diagnostic;
+    let usage;
     let operation = "check the MCP request origin";
     try {
       const requestOrigin = req.headers.origin;
@@ -308,10 +309,12 @@ export function createRelay({ config, store, duo, checkHost, log = () => {} }) {
       const diagnose = details => { diagnostic = details; };
       if (link) {
         operation = "check the attachment on the assigned Mac";
-        result = await proxyAttachmentLink(req, res, backend, warn, diagnose, async (attachmentId, reference) => {
+        result = await proxyAttachmentLink(req, res, backend, warn, diagnose, async (attachmentId, reference, size) => {
           operation = "save the attachment download link";
           if (res.destroyed) return "client_disconnected";
-          const download = await issueAttachmentLink(store, origin, accountId, attachmentId, reference, backend.attachmentBinding);
+          const download = await issueAttachmentLink(store, origin, {
+            accountId, attachmentId, reference, size, binding: backend.attachmentBinding,
+          });
           if (!download) {
             const code = "mcp_grant_inactive";
             diagnostic = { code, reason: identityReasons[code] };
@@ -323,8 +326,10 @@ export function createRelay({ config, store, duo, checkHost, log = () => {} }) {
         });
       } else {
         operation = attachment ? "stream the attachment from the assigned Mac" : "forward the MCP request to the assigned Mac";
-        const forward = attachment ? proxyAttachment : proxyMcp;
-        result = await forward(req, res, backend, warn, diagnose);
+        const reportUsage = details => { usage = details; };
+        result = attachment
+          ? await proxyAttachment(req, res, backend, warn, diagnose, reportUsage, config.transcription)
+          : await proxyMcp(req, res, backend, warn, diagnose, reportUsage);
       }
     } catch (error) {
       diagnostic = requestFailure(error, operation);
@@ -334,7 +339,7 @@ export function createRelay({ config, store, duo, checkHost, log = () => {} }) {
         event: link ? "attachment_link" : attachment ? "attachment_request" : "mcp_request",
         result, accountId, warning,
         status: result === "internal_error" ? 500 : res.statusCode,
-        durationMs: Math.round(performance.now() - started), ...diagnostic,
+        durationMs: Math.round(performance.now() - started), ...diagnostic, ...usage,
       });
     }
   }
@@ -354,6 +359,7 @@ export function createRelay({ config, store, duo, checkHost, log = () => {} }) {
     let result = "internal_error";
     let diagnostic;
     let warning;
+    let usage;
     let operation = "verify access to the assigned Mac for the attachment download";
     try {
       const backend = await store.findAttachmentBackend(accountId, binding);
@@ -374,13 +380,13 @@ export function createRelay({ config, store, duo, checkHost, log = () => {} }) {
       }
       operation = "stream the original attachment from the assigned Mac";
       result = await proxyAttachmentDownload(req, res, backend, attachmentId, reference,
-        code => { warning = code; }, details => { diagnostic = details; });
+        code => { warning = code; }, details => { diagnostic = details; }, details => { usage = details; });
     } catch (error) {
       diagnostic = requestFailure(error, operation);
       respondToFailure(res);
     } finally {
       log({ event: "attachment_download", result, accountId, warning, status: res.statusCode,
-        durationMs: Math.round(performance.now() - started), ...diagnostic });
+        durationMs: Math.round(performance.now() - started), ...diagnostic, ...usage });
     }
   }
 

@@ -14,6 +14,7 @@ const origin = "https://relay.example.test";
 const resource = `${origin}/mcp`;
 const redirectUri = "https://chat.example.test/oauth/clients/mcp:imessage/callback";
 const webuiSecret = "synthetic-client-secret-for-relay-tests";
+const transcriptionToken = "synthetic-transcription-token";
 const duoIssuer = "https://duo.example.test/oidc/test";
 const scope = "imessage:read";
 const syntheticReference = createHash("sha256").update("synthetic fixture").digest("base64url");
@@ -66,9 +67,10 @@ function browser(endpoint, defaultHeaders = {}) {
   };
 }
 
-async function start(t) {
+async function start(t, { withTranscription = false } = {}) {
   const { newPool } = await testDatabase(t);
   const macRequests = [];
+  const providerUploads = [];
   const backends = await Promise.all(["first", "second"].map(async name => ({
     name,
     token: `synthetic-backend-token-for-${name}-user`,
@@ -114,6 +116,26 @@ async function start(t) {
         return;
       }
       if (req.url === ATTACHMENT_PATH) {
+        const { attachment_id } = JSON.parse(bytes);
+        if (attachment_id === 25) {
+          const audio = `${name} synthetic audio`;
+          res.writeHead(200, {
+            "content-type": "audio/mpeg",
+            "content-disposition": "attachment; filename*=UTF-8''fixture.mp3",
+            "content-length": String(Buffer.byteLength(audio)),
+          }).end(audio);
+          return;
+        }
+        if (attachment_id === 24) {
+          const image = Buffer.from([0xff, 0xd8, 0xff, 0xd9]);
+          res.writeHead(200, {
+            "content-type": "image/jpeg",
+            "content-disposition": "attachment; filename*=UTF-8''fixture.jpg",
+            "content-length": String(image.length),
+          });
+          res.end(image);
+          return;
+        }
         const file = `${name} synthetic attachment`;
         res.writeHead(200, {
           "content-type": "application/pdf",
@@ -124,17 +146,39 @@ async function start(t) {
         return;
       }
       res.writeHead(200, { "content-type": "application/json" });
-      res.end(JSON.stringify({ jsonrpc: "2.0", id: 1, result: { backend: name } }));
+      const { id, params } = JSON.parse(bytes);
+      const result = params?.name === "list_unread_messages"
+        ? { structuredContent: { data: { messages: [{ message_id: 1 }, { message_id: 2 }] } } }
+        : { backend: name };
+      res.end(JSON.stringify({ jsonrpc: "2.0", id, result }));
     }))}/mcp`,
   })));
-  const config = loadConfig({
+  const env = {
     PUBLIC_BASE_URL: origin, DATABASE_URL: process.env.TEST_DATABASE_URL,
     STATE_ENCRYPTION_KEY: randomBytes(32).toString("base64"),
     DUO_OIDC_ISSUER: duoIssuer,
     DUO_CLIENT_ID: "test-duo-relay", DUO_CLIENT_SECRET: "test-duo-secret",
     OPEN_WEBUI_CLIENT_ID: "test-webui", OPEN_WEBUI_CLIENT_SECRET: webuiSecret,
     OPEN_WEBUI_REDIRECT_URI: redirectUri, ADMIN_EMAILS: "admin@example.test",
-  });
+  };
+  if (withTranscription) {
+    const provider = await listen(t, createServer(async (req, res) => {
+      assert.equal(req.url, "/v1/audio/transcriptions");
+      assert.equal(req.headers.authorization, `Bearer ${transcriptionToken}`);
+      const chunks = [];
+      for await (const chunk of req) chunks.push(chunk);
+      const form = await new Response(Buffer.concat(chunks), { headers: req.headers }).formData();
+      const audio = await form.get("file").text();
+      providerUploads.push(audio);
+      const name = audio.split(" ")[0];
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ text: `${name} synthetic transcript` }));
+    }));
+    env.TRANSCRIPTION_URL = `${provider}/v1/audio/transcriptions`;
+    env.TRANSCRIPTION_TOKEN = transcriptionToken;
+    env.TRANSCRIPTION_MODEL = "synthetic-model";
+  }
+  const config = loadConfig(env);
   const store = await openStore(newPool(), config.stateKey);
   for (const { name, url, token } of backends) {
     await store.saveUser({ email: `${name}@example.test`, enabled: true, backendUrl: url, backendToken: token });
@@ -163,7 +207,7 @@ async function start(t) {
     return startRelay(await openStore(newPool(), config.stateKey));
   }
   const drainActivity = () => Promise.all(activityLoggers.map(activity => activity.drain()));
-  return { store, backends, endpoint, macRequests, logs, anotherRelay, drainActivity };
+  return { store, backends, endpoint, macRequests, logs, anotherRelay, drainActivity, providerUploads };
 }
 
 async function followDuo(client, duoRedirect, name) {
@@ -244,32 +288,42 @@ function callMcp(client, token) {
 }
 
 test("attachment requests use the current OAuth user's Mac and respect revoked grants", databaseTest, async t => {
-  const { store, endpoint, backends, macRequests, logs, drainActivity } = await start(t);
+  const { store, endpoint, backends, macRequests, logs, drainActivity, providerUploads } =
+    await start(t, { withTranscription: true });
   const client = browser(endpoint);
-  const download = token => client(ATTACHMENT_PATH, {
+  const requestAttachment = (variant, token) => client(ATTACHMENT_PATH, {
     method: "POST",
     headers: { "content-type": "application/json", ...(token ? { authorization: `Bearer ${token}` } : {}) },
-    body: JSON.stringify({ attachment_id: 21, variant: "original" }),
+    body: JSON.stringify({ attachment_id: variant === "transcript" ? 25 : 21, variant }),
   });
-  assert.equal((await download()).status, 401);
+  assert.equal((await requestAttachment("original")).status, 401);
+  assert.equal((await requestAttachment("transcript")).status, 401);
   for (const [index, name] of ["first", "second"].entries()) {
     const connected = await connect(client, name);
     const { access_token } = await exchange(client, connected);
-    const response = await download(access_token);
+    const response = await requestAttachment("original", access_token);
     assert.equal(response.status, 200);
     assert.equal(await response.text(), `${name} synthetic attachment`);
-    assert.equal(macRequests[index].authorization, `Bearer ${backends[index].token}`);
+    const transcript = await requestAttachment("transcript", access_token);
+    assert.equal(transcript.status, 200);
+    assert.deepEqual(await transcript.json(), { text: `${name} synthetic transcript` });
+    assert.equal(macRequests[2 * index].authorization, `Bearer ${backends[index].token}`);
+    assert.equal(macRequests[2 * index + 1].authorization, `Bearer ${backends[index].token}`);
+    assert.deepEqual(JSON.parse(macRequests[2 * index + 1].bytes), { attachment_id: 25, variant: "original" });
     await store.saveUser({ email: `${name}@example.test`, enabled: false, backendUrl: backends[index].url });
-    assert.equal((await download(access_token)).status, 401);
+    assert.equal((await requestAttachment("original", access_token)).status, 401);
+    assert.equal((await requestAttachment("transcript", access_token)).status, 401);
   }
-  assert.equal(macRequests.length, 2);
+  assert.equal(macRequests.length, 4);
+  assert.deepEqual(providerUploads, ["first synthetic audio", "second synthetic audio"]);
   const successful = logs.filter(entry => entry.event === "attachment_request" && entry.result === "ok");
   assert.equal(new Set(successful.map(entry => entry.accountId)).size, 2);
-  assert.doesNotMatch(JSON.stringify(logs), /attachment_id|fixture\.pdf|synthetic attachment|synthetic-backend-token/);
+  assert.doesNotMatch(JSON.stringify(logs),
+    /attachment_id|fixture\.pdf|fixture\.mp3|synthetic attachment|synthetic audio|synthetic transcript|synthetic-(backend|transcription)-token/);
   await drainActivity();
 });
 
-test("large attachment links survive a relay restart, stream ranges, and expire on Mac reassignment", databaseTest, async t => {
+test("download links survive a relay restart and support ranges, extension, and revocation", databaseTest, async t => {
   const { store, endpoint, backends, anotherRelay, macRequests, logs, drainActivity } = await start(t);
   const client = browser(endpoint);
   const { access_token } = await exchange(client, await connect(client, "first"));
@@ -296,6 +350,7 @@ test("large attachment links survive a relay restart, stream ranges, and expire 
   assert.ok(ttl <= ninetyDays && ttl >= ninetyDays - 10);
   const metadata = await store.getTransient("attachment-link", link.pathname.slice(3));
   assert.equal(metadata.keyHash, createHash("sha256").update(key).digest("hex"));
+  assert.equal(metadata.size, 5_000_000_000);
   assert.doesNotMatch(JSON.stringify(metadata), new RegExp(key));
   assert.deepEqual(macRequests.map(({ bytes }) => JSON.parse(bytes)), [
     { attachment_id: 22, variant: "inspect" },
@@ -332,13 +387,50 @@ test("large attachment links survive a relay restart, stream ranges, and expire 
   assert.equal(original.headers.get("content-type"), "application/pdf");
   assert.equal(await original.text(), "first synthetic download");
 
+  const post = (path, body) => client(path, {
+    method: "POST", headers: { "content-type": "application/json", authorization: `Bearer ${access_token}` },
+    body: JSON.stringify(body),
+  });
+  const deliveredImage = await post(ATTACHMENT_PATH, { attachment_id: 24, variant: "original" });
+  assert.equal(deliveredImage.headers.get("content-type"), "image/jpeg");
+  const deliveredMessages = await post("/mcp", { jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "list_unread_messages" } });
+  assert.equal((await deliveredMessages.json()).result.structuredContent.data.messages.length, 2);
+
+  const admin = browser(endpoint);
+  const path = "/admin?tab=attachments";
+  assert.equal((await followDuo(admin, await admin(path), "admin")).status, 303);
+  const html = await (await admin(path)).text();
+  assert.match(html, /aria-current="page">Attachments/);
+  assert.match(html, /first@example\.test/);
+  assert.match(html, /Attachment 21/);
+  for (const downloadUrl of [url, small.url]) {
+    assert.ok(!html.includes(new URL(downloadUrl).searchParams.get("key")));
+  }
+  const csrf = html.match(/name="csrf" value="([^"]+)"/)[1];
+  const { links: entries } = await store.listAttachmentLinks();
+  const changeLink = (action, attachmentId) => admin(path, {
+    method: "POST", headers: { "content-type": "application/x-www-form-urlencoded" },
+    body: new URLSearchParams({
+      csrf, action, attachmentLinkId: entries.find(item => item.attachmentId === attachmentId).id,
+    }),
+  });
+  assert.equal((await changeLink("extend-attachment", 21)).status, 303);
+  assert.match(await (await admin(path)).text(), /180-day limit reached/);
+  assert.equal((await download(url, { headers })).status, 206);
+  assert.equal((await changeLink("revoke-attachment", 23)).status, 303);
+  assert.equal((await download(small.url)).status, 404);
+  assert.doesNotMatch(await (await admin(path)).text(), /Attachment 23/);
+
   await store.saveUser({ email: "first@example.test", enabled: true,
     backendUrl: backends[1].url, backendToken: backends[1].token });
   assert.equal((await download(url, { headers })).status, 404);
-  assert.equal(macRequests.length, 6);
+  assert.equal(macRequests.length, 9);
   assert.ok(logs.some(entry => entry.event === "attachment_download" && entry.accountId && entry.result === "ok"));
   assert.doesNotMatch(JSON.stringify(logs), new RegExp(`${key}|fixture\\.mp4|synthetic-backend-token|attachment_id`));
   await drainActivity();
+  const usage = await (await admin("/admin?tab=logs")).text();
+  assert.match(usage, /Messages returned<\/dt><dd>2<\/dd>/);
+  assert.match(usage, /Images returned<\/dt><dd>1<\/dd>/);
 });
 
 test("one Open WebUI client gets isolated grants with shared state, refresh and revocation", databaseTest, async t => {

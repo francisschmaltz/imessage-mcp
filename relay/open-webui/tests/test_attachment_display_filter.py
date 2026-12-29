@@ -12,10 +12,11 @@ SPEC.loader.exec_module(MODULE)
 
 PHOTO = "bb5f043c-ec31-434e-a807-46f36b3ed34d"
 PDF = "5d13b3d9-66d9-4053-b9c7-14ef9e4531af"
+PREVIEW = "8b673b64-4830-456f-b259-b85c4d300a5a"
 PHOTO_MARKER = "[[imessage_attachment_1]]"
 PDF_MARKER = "[[imessage_attachment_2]]"
 PHOTO_LINK = f"![iMessage photo](/api/v1/files/{PHOTO}/content)"
-PDF_LINK = f"[Open PDF](/api/v1/files/{PDF}/content)"
+PDF_LINK = f"[Download original](/api/v1/files/{PDF}/content?attachment=true)"
 
 
 def choice(text=None, finish=None):
@@ -57,8 +58,16 @@ class AttachmentDisplayTest(unittest.TestCase):
         self.assertLess(text.index(PHOTO_LINK), text.index("After"))
         self.assertEqual(1, text.count(PHOTO_LINK))
         self.assertEqual(1, text.count(PDF_LINK))
-        self.assertIn(f"[Download original](/api/v1/files/{PHOTO}/content?attachment=true)", text)
+        self.assertNotIn(f"[Download original](/api/v1/files/{PHOTO}/content?attachment=true)", text)
+        self.assertNotIn("[Open PDF]", text)
         self.assertNotIn(PDF_LINK, str(self.stream(choice(finish="stop"))))
+
+    def test_jpeg_preview_keeps_the_original_download_link(self):
+        self.request.state.imessage_attachment_display["reply"][0]["image_id"] = PREVIEW
+        event = self.stream(choice(f"{PHOTO_MARKER}\n"))
+        text = event["choices"][0]["delta"]["content"]
+        self.assertIn(f"![iMessage photo](/api/v1/files/{PREVIEW}/content)", text)
+        self.assertIn(f"[Download original](/api/v1/files/{PHOTO}/content?attachment=true)", text)
 
     def test_marker_in_a_code_fence_gets_a_preview_after_the_fence(self):
         for ending in ("\n```", ""):
@@ -105,6 +114,7 @@ class AttachmentDisplayTest(unittest.TestCase):
         self.assertEqual(reply["output"][0]["content"][0]["text"], reply["content"])
         self.assertEqual(1, reply["content"].count(PHOTO_LINK))
         self.assertIn(PDF_LINK, reply["content"])
+        reply["content"] += f"\n[Open PDF](/api/v1/files/{PDF}/content)"
         user = {"role": "user", "content": PHOTO_LINK}
         asyncio.run(self.filter.request({"messages": [user, reply]}, __request__=self.request))
         self.assertTrue(self.request.state.imessage_attachment_filter_enabled)
@@ -117,21 +127,25 @@ class AttachmentDisplayTest(unittest.TestCase):
         event = choice(PHOTO_MARKER, finish="stop")
         self.assertEqual(choice(PHOTO_MARKER, finish="stop"), self.stream(event, reply="other"))
 
-    def test_request_removes_private_download_cards_from_model_history(self):
+    def test_inlet_and_request_remove_private_cards_before_retrieval_and_model_history(self):
         url = f"https://relay.example.test/a/{PHOTO}?key={'A' * 43}"
-        private = {"type": "file", "url": url, "imessage_download": True}
+        large_download = {"type": "file", "url": url, "imessage_download": True}
+        audio = {"type": "file", "id": PHOTO, "meta": {"content_type": "audio/wav"}, "imessage_download": True}
         unrelated = {"type": "file", "id": PDF}
-        body = {
-            "files": [private, unrelated],
-            "metadata": {"files": [private, unrelated]},
-            "messages": [{"role": "assistant", "content": "File ready.", "files": [private]}],
-            "input": [{"role": "assistant", "content": "File ready.", "files": [private]}],
-        }
-        asyncio.run(self.filter.request(body, __request__=self.request))
-        self.assertNotIn(url, str(body))
-        self.assertEqual(body["files"], [unrelated])
-        self.assertEqual(body["metadata"]["files"], [unrelated])
-        self.assertEqual(body["messages"][0]["content"], "File ready.")
+        for hook in (self.filter.inlet, self.filter.request):
+            with self.subTest(hook=hook.__name__):
+                body = {
+                    "files": [large_download, audio, unrelated],
+                    "metadata": {"files": [large_download, audio, unrelated]},
+                    "messages": [{"role": "assistant", "content": "File ready.", "files": [audio]}],
+                    "input": [{"role": "assistant", "content": "File ready.", "files": [audio]}],
+                }
+                asyncio.run(hook(body))
+                self.assertNotIn(url, str(body))
+                self.assertNotIn(PHOTO, str(body))
+                self.assertEqual(body["files"], [unrelated])
+                self.assertEqual(body["metadata"]["files"], [unrelated])
+                self.assertEqual(body["messages"][0]["content"], "File ready.")
 
     def test_empty_responses_snapshot_keeps_existing_output_and_saves_fallback(self):
         completed = {"type": "response.completed", "response": {"output": []}}

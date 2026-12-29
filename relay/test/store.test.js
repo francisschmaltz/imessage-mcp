@@ -24,13 +24,14 @@ test("bounds shared recent activity and keeps only allowlisted metadata", databa
 
   for (let index = 0; index < ACTIVITY_LIMIT; index++) {
     const writer = index % 2 ? otherLogger : logger;
-    writer.log({ event: "mcp_request", result: "ok", status: 200 });
+    writer.log({ event: "mcp_request", result: "ok", status: 200, messagesReturned: 2 });
   }
   await Promise.all([logger.drain(), otherLogger.drain()]);
   logger.log({ event: "mcp_request", result: BACKEND_TOKEN, body: "synthetic message" });
   logger.log({
     event: "mcp_request", result: "upstream_timeout", status: 504, durationMs: 95_000,
     warning: "backend_http", email: EMAIL, accountId: "example-id", token: BACKEND_TOKEN, body: "synthetic message",
+    messagesReturned: 100, imagesReturned: 100,
   });
   await logger.drain();
 
@@ -41,9 +42,9 @@ test("bounds shared recent activity and keeps only allowlisted metadata", databa
   assert.ok(activity[0].time instanceof Date);
   assert.deepEqual({ ...activity[0], time: undefined }, {
     time: undefined, event: "mcp_request", result: "upstream_timeout", status: 504,
-    durationMs: 95_000, warning: "backend_http", email: null,
+    durationMs: 95_000, warning: "backend_http", email: null, messagesReturned: null, imagesReturned: null,
   });
-  assert.ok(activity.slice(1).every(row => row.result === "ok"));
+  assert.ok(activity.slice(1).every(row => row.result === "ok" && row.messagesReturned === 2));
   assert.equal(output.length, ACTIVITY_LIMIT + 2);
 });
 
@@ -72,14 +73,18 @@ test("attributes activity to a known account and preserves older rows without on
   assert.ok(rows.every(row => !("accountId" in row)));
 });
 
-test("ignores attribution from a slot that an older writer reused", databaseTest, async (t) => {
+test("ignores attribution and usage from a slot that an older writer reused", databaseTest, async (t) => {
   const { newPool } = await testDatabase(t);
   const pool = newPool();
   const store = await openStore(pool, randomBytes(32));
   t.after(() => store.close());
   const account = await store.bindIdentity(LOGIN, { admin: true });
-  await store.appendActivity({ time: new Date(), event: "admin_sign_in", result: "ok", accountId: account.id });
-  assert.equal((await store.listActivity())[0].email, EMAIL);
+  await store.appendActivity({
+    time: new Date(), event: "attachment_request", result: "ok", accountId: account.id, imagesReturned: 1,
+  });
+  const [original] = await store.listActivity();
+  assert.equal(original.email, EMAIL);
+  assert.equal(original.imagesReturned, 1);
 
   await pool.query(`
     UPDATE relay_activity SET
@@ -88,6 +93,7 @@ test("ignores attribution from a slot that an older writer reused", databaseTest
   const [activity] = await store.listActivity();
   assert.equal(activity.result, "unauthorized");
   assert.equal(activity.email, null);
+  assert.equal(activity.imagesReturned, null);
 });
 
 async function storeFor(t) {
@@ -310,6 +316,76 @@ test("keeps issued downloads usable after OAuth grant expiry and preserves revoc
   await store.prune();
   const { rowCount } = await pool.query("SELECT 1 FROM relay_oauth_records WHERE model = 'Grant' AND id = $1", [binding.grant]);
   assert.equal(rowCount, 0);
+});
+
+test("manages legacy and current attachment links without exposing credentials", databaseTest, async (t) => {
+  const { newPool } = await testDatabase(t);
+  const pool = newPool();
+  const store = await openStore(pool, randomBytes(32));
+  t.after(() => store.close());
+  await linkUser(store);
+  const { id: accountId } = await store.bindIdentity(LOGIN);
+  const grant = store.adapter("Grant");
+  const access = store.adapter("AccessToken");
+  const grantId = "synthetic-managed-grant";
+  await grant.upsert(grantId, { accountId }, 60);
+  await access.upsert("synthetic-managed-access", { accountId, grantId }, 60);
+  const { attachmentBinding: binding } = await store.findBackend(
+    accountId, "synthetic-managed-access", undefined, { attachmentLink: true },
+  );
+
+  const originalId = randomUUID();
+  const latestId = randomUUID();
+  const ttl = 90 * 24 * 60 * 60;
+  const legacy = { accountId, binding, attachmentId: 123, keyHash: "synthetic-key-hash", reference: "synthetic-file-ref" };
+  assert.equal(await store.putAttachmentLink(originalId, legacy, ttl), true);
+  // Simulate an active link written by a release that did not track issuance.
+  await pool.query("UPDATE relay_transient_records SET attachment_issued_at = NULL WHERE kind = 'attachment-link'");
+  assert.equal(await store.putAttachmentLink(latestId, { ...legacy, attachmentId: 456, size: 400_000_000 }, ttl), true);
+  await store.putTransient("login", "synthetic-login-flow", { cookie: "fixture" }, ttl);
+  await pool.query("UPDATE relay_oauth_records SET expires_at = clock_timestamp() WHERE model = 'Grant' AND id = $1", [binding.grant]);
+
+  const { links } = await store.listAttachmentLinks();
+  assert.equal(links.length, 2);
+  const original = links.find(link => link.attachmentId === 123);
+  const latest = links.find(link => link.attachmentId === 456);
+  for (const link of links) {
+    assert.equal(link.email, EMAIL);
+    assert.equal(link.active, true);
+    assert.match(link.id, /^[a-f0-9]{64}$/);
+    assert.equal(link.expiresAt - link.createdAt, ttl * 1_000);
+    assert.equal(link.maxExpiresAt - link.createdAt, ttl * 2_000);
+  }
+  assert.equal(original.size, undefined);
+  assert.equal(latest.size, 400_000_000);
+  assert.doesNotMatch(JSON.stringify(links), /keyHash|reference|binding|accountId|synthetic-/);
+
+  const attempts = await Promise.all([
+    store.extendAttachmentLink(original.id),
+    store.extendAttachmentLink(original.id),
+  ]);
+  assert.deepEqual(attempts.sort(), ["at_limit", "extended"]);
+  const extended = (await store.listAttachmentLinks()).links.find(link => link.id === original.id);
+  assert.deepEqual(extended.createdAt, original.createdAt);
+  assert.deepEqual(extended.expiresAt, original.maxExpiresAt);
+  assert.deepEqual(await store.getTransient("attachment-link", originalId), legacy);
+  assert.equal(await grant.find(grantId), undefined);
+  const { rows: [retained] } = await pool.query(
+    "SELECT attachment_links_until FROM relay_oauth_records WHERE model = 'Grant' AND id = $1", [binding.grant],
+  );
+  assert.deepEqual(retained.attachment_links_until, extended.expiresAt);
+
+  assert.equal(await store.revokeAttachmentLink(latest.id), true);
+  assert.equal(await store.revokeAttachmentLink(latest.id), false);
+  assert.equal(await store.extendAttachmentLink(latest.id), "unavailable");
+  assert.equal(await store.getTransient("attachment-link", latestId), undefined);
+  assert.deepEqual(await store.getTransient("attachment-link", originalId), legacy);
+
+  await access.revokeByGrantId(grantId);
+  assert.equal(await store.extendAttachmentLink(original.id), "unavailable");
+  assert.equal((await store.listAttachmentLinks()).links[0].active, false);
+  assert.equal(await store.revokeAttachmentLink(original.id), true);
+  assert.deepEqual((await store.listAttachmentLinks()).links, []);
 });
 
 test("looks up, consumes, expires and revokes opaque OAuth records", databaseTest, async (t) => {

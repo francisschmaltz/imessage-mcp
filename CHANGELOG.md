@@ -7,6 +7,9 @@ this file follows [keep a changelog](https://keepachangelog.com/en/1.1.0/), and 
 ### added
 
 - Serve attachments under 150 MB and JPEG previews through authenticated private HTTP in full privacy mode. The relay can also issue 90-day download links for originals up to 5 GB and stream them from the assigned Mac.
+- Open PDFs and play voice messages from file cards in stock Open WebUI. Show more image formats at original quality and use WAV previews for compatible CAF, AIFF, and AMR audio.
+- Show transcripts alongside audio attachments in Open WebUI when the relay has an OpenAI-compatible transcription endpoint, bearer token, and model configured.
+- View recent message and image totals in the relay admin page. Manage individual download links, including revocation and extensions up to 180 days from issue.
 - `server_status` reports keyword index memory usage and limits, and semantic index size, in MB alongside byte counts.
 - Page through live incoming unread messages, including attachment-only messages, without changing their read state.
 - Search on Apple Silicon with ordinary questions in full privacy mode. Combine exact phrases and local semantic matches, use contact names and nicknames, and return verified messages, nearby thread context, and attachment IDs. A relevant message can come from another participant in the named person's conversation.

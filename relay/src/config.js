@@ -1,3 +1,5 @@
+import { loadTranscriptionConfig } from "./transcription.js";
+
 function required(env, name) {
   const value = env[name]?.trim();
   if (!value) throw new Error(`Set ${name}.`);
@@ -73,6 +75,7 @@ export function loadConfig(env = process.env) {
 
   return {
     publicUrl, adminEmails, databaseUrl: database.href, stateKey, port,
+    transcription: loadTranscriptionConfig(env),
     host: env.HOST ?? "127.0.0.1",
     duo: {
       issuer: duoIssuer,

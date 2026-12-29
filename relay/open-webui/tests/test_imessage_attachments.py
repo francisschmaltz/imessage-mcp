@@ -14,12 +14,21 @@ JPEG = b"\xff\xd8\xff" + b"synthetic jpeg"
 PNG = b"\x89PNG\r\n\x1a\n" + b"synthetic png"
 GIF = b"GIF89a" + b"synthetic gif"
 WEBP = b"RIFF\x10\0\0\0WEBP" + b"synthetic webp"
-AVIF = b"\x00\x00\x00\x18ftypavif\x00\x00\x00\x00" + b"synthetic avif"
-HEIC = b"synthetic heic"
+BMP = b"BM" + b"\x3a\x00\x00\x00" + b"\x00" * 4 + b"\x36\x00\x00\x00" + b"\x28\x00\x00\x00" + b"\x00" * 40
+ICO = b"\x00\x00\x01\x00\x01\x00" + b"\x00" * 16
+WAV = b"RIFF\x0c\x00\x00\x00WAVE" + b"data\x00\x00\x00\x00"
 DOWNLOAD_KEY = "A" * 43
 DOWNLOAD_PATH = f"/a/4242c629-c944-4ead-bcd5-024745719d67?key={DOWNLOAD_KEY}"
 DOWNLOAD_URL = f"https://relay.example.test{DOWNLOAD_PATH}"
 DOWNLOAD_TTL = 90 * 24 * 60 * 60
+
+
+def file_type_box(major_brand, *compatible_brands):
+    fields = major_brand + b"\x00" * 4 + b"".join(compatible_brands)
+    return (8 + len(fields)).to_bytes(4, "big") + b"ftyp" + fields
+
+
+HEIC = file_type_box(b"heic", b"mif1") + b"synthetic heic"
 
 
 def load_plugin(name):
@@ -93,6 +102,7 @@ def json_response(data, status=200):
 class AttachmentToolTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         self.plugin = load_tool()
+        self.tool = self.plugin.Tools()
         self.user = SimpleNamespace(id="fixture-webui-user")
         self.connection = {
             "type": "mcp",
@@ -147,14 +157,14 @@ class AttachmentToolTests(unittest.IsolatedAsyncioTestCase):
         self.message_files[message_id] = update["files"]
         return SimpleNamespace(id=chat_id)
 
-    async def call(self, attachment_id=42, reply_id="fixture-reply"):
-        return await self.plugin.Tools().show_imessage_attachment(
+    async def call(self, attachment_id=42, reply_id="fixture-reply", *, show_cards=True):
+        return await self.tool.show_imessage_attachment(
             attachment_id,
             __request__=self.request,
             __user__={"id": self.user.id},
             __chat_id__="fixture-chat",
             __message_id__=reply_id,
-            __event_emitter__=self.event_emitter,
+            __event_emitter__=self.event_emitter if show_cards else None,
         )
 
     def display(self, reply_id="fixture-reply"):
@@ -171,7 +181,11 @@ class AttachmentToolTests(unittest.IsolatedAsyncioTestCase):
             ("png", "image/png", PNG),
             ("gif", "image/gif", GIF),
             ("webp", "image/webp", WEBP),
-            ("avif", "image/avif", AVIF),
+            ("bmp", "image/bmp", BMP),
+            ("ico", "image/vnd.microsoft.icon", ICO),
+            ("avif", "image/avif", file_type_box(b"avif", b"mif1") + b"synthetic avif"),
+            ("avif-compatible", "image/avif", file_type_box(b"mif1", b"avif")),
+            ("avif-sequence", "image/avif", file_type_box(b"avis", b"msf1")),
         )
         for suffix, mime, data in images:
             with self.subTest(mime=mime):
@@ -188,6 +202,20 @@ class AttachmentToolTests(unittest.IsolatedAsyncioTestCase):
                 }])
                 self.assertEqual(self.saved[-1], (filename, mime, data))
         self.assertEqual(self.client.post.call_count, len(images))
+        self.assertTrue(all(call.kwargs["json"]["variant"] == "original" for call in self.client.post.call_args_list))
+
+    async def test_heif_formats_show_originals_inline_when_enabled(self):
+        self.tool.valves.INLINE_HEIF = True
+        for filename, content_type, body in (
+            ("fixture.heic", "image/heic", HEIC),
+            ("fixture.heif", "image/heif", file_type_box(b"mif1", b"msf1")),
+        ):
+            with self.subTest(filename=filename):
+                self.client.post.return_value = response(body, filename=filename, mime=content_type)
+                self.assert_safe_tool_result(await self.call(reply_id=filename))
+                item, = self.display(filename)
+                self.assertEqual(item["original_id"], item["image_id"])
+                self.assertEqual(self.saved[-1], (filename, content_type, body))
         self.assertTrue(all(call.kwargs["json"]["variant"] == "original" for call in self.client.post.call_args_list))
 
     async def test_heic_uses_jpeg_fallback_and_keeps_the_untouched_original(self):
@@ -224,9 +252,37 @@ class AttachmentToolTests(unittest.IsolatedAsyncioTestCase):
                 self.assertIsNone(item["image_id"])
         self.assertEqual(len(self.saved), 2)
 
-    async def test_pdf_video_and_document_keep_their_original(self):
+    async def test_pdf_uses_one_file_card_and_keeps_the_untouched_original(self):
+        data = b"%PDF-1.7 fixture contents"
+        self.client.post.return_value = response(data, filename="fixture.pdf", mime="application/pdf")
+        first, second = await asyncio.gather(self.call(), self.call())
+        self.assertEqual(first, second)
+        self.assertIn("PDF attachment card", first)
+        for private_value in [self.file_ids[0], "fixture.pdf", "/api/", "[[imessage_attachment_"]:
+            self.assertNotIn(private_value, first)
+        self.assertEqual(self.display(), [])
+        self.assertEqual(self.saved, [("fixture.pdf", "application/pdf", data)])
+        card, = self.message_files["fixture-reply"]
+        self.assertEqual(card, {
+            "type": "file",
+            "id": self.file_ids[0],
+            "name": "fixture.pdf",
+            "url": f"/api/v1/files/{self.file_ids[0]}/content",
+            "content_type": "application/pdf",
+            "meta": {"content_type": "application/pdf"},
+            "size": len(data),
+            "imessage_download": True,
+        })
+        self.event_emitter.assert_awaited_once_with({
+            "type": "chat:message:files", "data": {"files": [card]},
+        })
+        filtered = await load_plugin("attachment_display_filter").Filter().request(
+            {"messages": [{"role": "assistant", "content": first, "files": [card]}]}, __request__=self.request
+        )
+        self.assertEqual(filtered["messages"][0]["files"], [])
+
+    async def test_video_and_document_keep_their_original(self):
         for filename, mime, kind, stored_type in (
-            ("fixture.pdf", "application/pdf", "pdf", "application/pdf"),
             ("fixture.mp4", "video/mp4", "video", "video/mp4"),
             ("fixture.docx", "application/octet-stream", "file", "application/octet-stream"),
             ("fixture.html", "text/html", "file", "application/octet-stream"),
@@ -240,7 +296,137 @@ class AttachmentToolTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(item["kind"], kind)
                 self.assertEqual(item["original_id"], self.file_ids[-1])
                 self.assertEqual(self.saved[-1], (filename, stored_type, data))
-        self.assertEqual(self.client.post.call_count, 4)
+        self.assertEqual(self.client.post.call_count, 3)
+
+    async def test_native_audio_saves_a_private_transcript_card_beside_the_original(self):
+        data = b"synthetic MP3"
+        transcript = "Synthetic voice note\nCafé at five."
+        self.client.post.side_effect = [
+            response(data, filename="fixture.mp3", mime="audio/mpeg"),
+            json_response({"text": transcript}),
+        ]
+        notice, repeated = await asyncio.gather(self.call(), self.call())
+        self.assertEqual(notice, repeated)
+        self.assertIn("audio attachment card", notice)
+        self.assertIn("transcript file", notice)
+        self.assertNotIn(transcript, notice)
+        self.assertEqual(self.display(), [])
+        audio, transcript_card = self.message_files["fixture-reply"]
+        self.assertEqual(audio["id"], self.file_ids[0])
+        self.assertEqual(audio["meta"], {"content_type": "audio/mpeg"})
+        self.assertEqual(audio["name"], "fixture.mp3")
+        self.assertEqual(transcript_card["id"], self.file_ids[1])
+        self.assertEqual(transcript_card["name"], "Transcript.txt")
+        self.assertEqual(transcript_card["meta"], {"content_type": "text/plain"})
+        self.assertEqual(self.saved, [
+            ("fixture.mp3", "audio/mpeg", data),
+            ("Transcript.txt", "text/plain", transcript.encode()),
+        ])
+        self.event_emitter.assert_awaited_once_with({
+            "type": "chat:message:files", "data": {"files": [audio, transcript_card]},
+        })
+        history = {"messages": [{"role": "assistant", "content": notice, "files": [audio, transcript_card]}]}
+        filtered = await load_plugin("attachment_display_filter").Filter().request(history)
+        self.assertEqual(filtered["messages"][0]["files"], [])
+        for private_value in (*self.file_ids, transcript):
+            self.assertNotIn(private_value, str(filtered))
+        self.assertEqual(
+            [call.kwargs["json"]["variant"] for call in self.client.post.call_args_list],
+            ["original", "transcript"],
+        )
+        invocation = self.client.post.call_args
+        self.assertEqual(invocation.args, ("https://relay.example.test/mcp/attachment",))
+        self.assertEqual(invocation.kwargs["headers"]["Authorization"], "Bearer fixture-relay-oauth-token")
+        self.assertFalse(invocation.kwargs["allow_redirects"])
+
+    async def test_invalid_or_unavailable_transcript_keeps_the_audio_card(self):
+        rejected = (
+            json_response({"error": "transcription_disabled"}, 503),
+            json_response({"text": "x" * self.plugin.MAX_TRANSCRIPT_BYTES}),
+            json_response({"text": {"content": "synthetic"}}),
+            TimeoutError(),
+        )
+        for index, failure in enumerate(rejected):
+            with self.subTest(index=index):
+                reply_id = str(index)
+                self.client.post.side_effect = [
+                    response(b"synthetic MP3", filename="fixture.mp3", mime="audio/mpeg"),
+                    failure,
+                ]
+                self.assertEqual(await self.call(reply_id=reply_id), self.plugin.AUDIO_READY)
+                self.assertEqual(self.display(reply_id), [])
+                self.assertEqual(self.message_files[reply_id][0]["id"], self.file_ids[-1])
+
+    async def test_legacy_audio_saves_wav_and_original_cards_together(self):
+        sources = (("caf", "audio/x-caf"), ("aiff", "audio/aiff"), ("amr", "audio/amr"), ("m4a", "audio/x-caf"))
+        old_cards = [
+            {"type": "file", "name": "Previous document.pdf", "id": str(uuid4())},
+            {"type": "file", "name": "Download iMessage original", "url": DOWNLOAD_URL},
+        ]
+        for calls, (suffix, content_type) in enumerate(sources, start=1):
+            with self.subTest(suffix=suffix):
+                data = b"synthetic original audio"
+                filename = f"fixture.{suffix}"
+                self.message_files[suffix] = list(old_cards)
+                self.client.post.side_effect = [
+                    response(data, filename=filename, mime=content_type),
+                    response(WAV, filename="preview.wav", mime="audio/wav"),
+                    json_response({"error": "transcription_disabled"}, 503),
+                ]
+                notice = await self.call(reply_id=suffix)
+                self.assertIn("audio attachment card", notice)
+                for value in [*self.file_ids[-2:], filename, "[[imessage_attachment_"]:
+                    self.assertNotIn(value, notice)
+                self.assertEqual(self.display(suffix), [])
+                cards = self.message_files[suffix]
+                self.assertEqual(cards[:2], old_cards)
+                preview, original = cards[2:]
+                self.assertEqual(preview["id"], self.file_ids[-1])
+                self.assertEqual(preview["name"], "Voice message (WAV)")
+                self.assertEqual(preview["meta"], {"content_type": "audio/wav"})
+                self.assertEqual(original["id"], self.file_ids[-2])
+                self.assertEqual(original["name"], filename)
+                self.assertEqual(self.saved[-2:], [(filename, content_type, data), ("preview.wav", "audio/wav", WAV)])
+                self.assertEqual(self.plugin.Chats.upsert_message_to_chat_by_id_and_message_id.await_count, calls)
+                self.assertEqual(self.event_emitter.await_count, calls)
+                self.assertEqual(self.event_emitter.await_args.args, ({
+                    "type": "chat:message:files", "data": {"files": cards},
+                },))
+        self.assertEqual(
+            [call.kwargs["json"]["variant"] for call in self.client.post.call_args_list],
+            ["original", "audio-preview", "transcript"] * len(sources),
+        )
+
+    async def test_invalid_or_oversized_audio_previews_leave_the_original_card(self):
+        previews = (
+            response(WAV, filename="preview.wav", mime="audio/mpeg"),
+            response(b"not a wave file", filename="preview.wav", mime="audio/wav"),
+            response(WAV, filename="preview.wav", mime="audio/wav",
+                     **{"Content-Length": str(self.plugin.MAX_AUDIO_PREVIEW_BYTES + 1)}),
+        )
+        for index, preview in enumerate(previews):
+            reply_id = str(index)
+            self.client.post.side_effect = [
+                response(b"original CAF", filename="fixture.caf", mime="audio/x-caf"), preview,
+                json_response({"error": "transcription_disabled"}, 503),
+            ]
+            self.assertIn("audio attachment card", await self.call(reply_id=reply_id))
+            self.assertEqual(self.display(reply_id), [])
+            self.assertEqual(self.message_files[reply_id][0]["id"], self.file_ids[-1])
+        self.assertEqual(len(self.saved), len(previews))
+
+    async def test_keeps_one_download_fallback_without_a_card_emitter(self):
+        for filename, content_type, kind in (
+            ("fixture.pdf", "application/pdf", "pdf"), ("fixture.caf", "audio/x-caf", "file"),
+        ):
+            with self.subTest(filename=filename):
+                self.client.post.return_value = response(b"original", filename=filename, mime=content_type)
+                self.assert_safe_tool_result(await self.call(reply_id=filename, show_cards=False))
+                record, = self.display(filename)
+                self.assertEqual(record["kind"], kind)
+                self.assertNotIn("file_cards", record)
+        self.event_emitter.assert_not_awaited()
+        self.assertEqual(self.client.post.call_count, 2)
 
     async def test_refreshes_the_relay_token_once_on_auth_failure(self):
         self.oauth.side_effect = [
@@ -370,6 +556,48 @@ class AttachmentToolTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.display(), [])
         self.assertEqual(self.saved, [])
 
+    async def test_audio_upload_limit_keeps_the_transcript_with_the_download_card(self):
+        transcript = "Synthetic voice note"
+        self.client.post.side_effect = [
+            response(b"synthetic MP3", filename="fixture.mp3", mime="audio/mpeg"),
+            json_response({"url": DOWNLOAD_URL, "expires_at": int(time()) + DOWNLOAD_TTL}),
+            json_response({"text": transcript}),
+        ]
+        async def reject_audio(request, **kwargs):
+            if kwargs["file"].filename == "fixture.mp3":
+                raise self.plugin.HTTPException(413)
+            return await self.save(request, **kwargs)
+
+        self.plugin.upload_file_handler.side_effect = reject_audio
+        result = await self.call()
+        self.assertIn("download card", result)
+        self.assertIn("transcript file", result)
+        self.assertNotIn(DOWNLOAD_URL, result)
+        self.assertNotIn(transcript, result)
+        self.assertEqual(self.display(), [])
+        card, transcript_card = self.message_files["fixture-reply"]
+        self.assertEqual(card["url"], DOWNLOAD_URL)
+        self.assertEqual(transcript_card["id"], self.file_ids[0])
+        self.event_emitter.assert_awaited_once()
+        self.assertEqual(self.saved, [("Transcript.txt", "text/plain", transcript.encode())])
+
+    async def test_transcript_upload_failure_keeps_the_audio_card(self):
+        self.client.post.side_effect = [
+            response(b"synthetic MP3", filename="fixture.mp3", mime="audio/mpeg"),
+            json_response({"text": "Synthetic voice note"}),
+        ]
+
+        async def reject_transcript(request, **kwargs):
+            if kwargs["file"].filename == "Transcript.txt":
+                raise self.plugin.HTTPException(413)
+            return await self.save(request, **kwargs)
+
+        self.plugin.upload_file_handler.side_effect = reject_transcript
+        self.assertEqual(await self.call(), self.plugin.AUDIO_READY)
+        audio, = self.message_files["fixture-reply"]
+        self.assertEqual(audio["id"], self.file_ids[0])
+        self.event_emitter.assert_awaited_once()
+
     async def test_unrelated_413_does_not_create_a_download_link(self):
         self.client.post.return_value = json_response({"error": "request_too_large"}, 413)
         self.assertEqual(await self.call(), "The Mac could not provide the attachment.")
@@ -410,8 +638,10 @@ class AttachmentToolTests(unittest.IsolatedAsyncioTestCase):
             chunks.append(chunk["choices"][0]["delta"]["content"])
         displayed = "".join(chunks)
         url = f"/api/v1/files/{self.file_ids[0]}/content"
-        self.assertLess(displayed.index("Before"), displayed.index(f"![iMessage photo]({url})"))
-        self.assertLess(displayed.index(f"[Download original]({url}?attachment=true)"), displayed.index("After"))
+        image_position = displayed.index(f"![iMessage photo]({url})")
+        self.assertLess(displayed.index("Before"), image_position)
+        self.assertLess(image_position, displayed.index("After"))
+        self.assertNotIn("Download original", displayed)
         request_body = {"messages": [{"role": "assistant", "content": displayed}]}
         await display_filter.request(request_body, __request__=self.request)
         model_history = request_body["messages"][0]["content"]

@@ -46,6 +46,10 @@ In Duo, enable the authorization code grant, PKCE S256, and the `openid` and `em
 
 Enter each Mac's MCP URL and bearer token once on the relay's admin page. The relay connects to HTTP and self-signed HTTPS backends over the private network and logs a warning when it uses either. The token is write-only.
 
+## Audio transcription
+
+To enable transcription, add `TRANSCRIPTION_URL`, `TRANSCRIPTION_MODEL`, and `TRANSCRIPTION_TOKEN` to the same `nomad/jobs/imessage-relay` Variable. The job passes them to the relay through its private environment template. See the [relay transcription settings](../README.md#audio-transcription) for the values.
+
 ## Deploy
 
 Wait for the image publish for your commit to succeed. Set the relay hostname in the job file, then render and submit the job.

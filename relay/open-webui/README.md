@@ -8,12 +8,16 @@ Install the Workspace Tool and reply filter on stock Open WebUI 0.12.0 or newer.
 4. Edit your model under **Workspace → Models**. Add **iMessage Attachment Display** under **Filters**. Enable the existing iMessage connection and **iMessage Attachments** in the model or in the chat. Use native function calling and a regular saved chat.
 5. If **Admin Panel → Settings → Documents → Files → Max Upload Size** is set below 150 MB, raise it to 150 MB to allow all inline attachments. Originals smaller than 150,000,000 bytes can be saved in Open WebUI. If Open WebUI rejects the upload because of its own size limit, the tool offers a download card instead.
 
-Ask the chat to show a photo from Messages. The model puts a text marker on its own line where it wants the photo. The reply filter replaces the marker with the photo and **Download original**. If the model omits the marker, the filter adds the attachment at the end of the answer.
+Ask the chat to show a photo from Messages. The model puts a text marker on its own line where it wants the photo. The reply filter replaces the marker with the image. If the model omits the marker, the filter adds the attachment at the end of the answer.
 
-For files under 150 MB, the tool uses the original for JPEG, PNG, GIF, WebP, and still AVIF images. For other image formats, the tool requests a JPEG from the Mac. PDFs get a viewer link and a download link. Videos get a playback link and a download link. The browser can download a video if playback is unavailable. Other files get a download link. **Download original** always returns the original file bytes.
+JPEG, PNG, GIF, WebP, AVIF, BMP, and ICO files under 150 MB appear inline at original quality. For other image formats, the tool requests a JPEG from the Mac and adds **Download original**. Enable `INLINE_HEIF` in the tool's **Valves** if your clients support HEIC and HEIF originals. Leave it off for chats viewed across Safari and browsers without HEIF support.
 
-Open WebUI saves these files under the signed-in user with file processing off. The browser and the native iPhone app fetch those previews from Open WebUI.
+PDFs get one file card with the stock PDF viewer. Voice messages and other audio appear as file cards with playback. On the web, open the card and select **Preview**. In the native iPhone app, tap the card to open the system preview. For CAF, AIFF, and AMR files that the Mac can convert, the reply includes a WAV playback card and the original file. The WAV preview limit is 32 MiB. Other download-only files get one download link. Videos have a playback link and a download link.
 
-Originals from 150 MB through 5 GB get a file card on the assistant reply. In the browser, click the card, then click its title to download. On iPhone, tap the card to download the file to the preview screen and use Save or Share. The link expires after 90 days. Ask for the attachment again to get a fresh card. Anyone with the link can use it while it is valid.
+When transcription is configured on the relay, open or download the private **Transcript.txt** card beside the audio card. Audio is still available if transcription fails. Update the Workspace Tool and reply filter together. See the [relay transcription setup](../README.md#audio-transcription).
+
+Open WebUI saves these files under the signed-in user with file processing off. The browser and the native iPhone app fetch the files from Open WebUI. All file bytes stay out of model input.
+
+Originals from 150 MB through 5 GB get a file card on the assistant reply. In the browser, click the card, then click its title to download. On iPhone, tap the card to download the file to the preview screen and use Save or Share. The link starts with 90 days of access. A relay administrator can extend it, or you can ask for the attachment again to get a fresh card. Anyone with the link can use it while it is valid.
 
 The relay streams the original from the assigned Mac when the client opens the download. The relay stores only the link record. Open WebUI saves the card and skips the large file upload. The model receives only a text message about the card.

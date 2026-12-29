@@ -68,6 +68,9 @@ job "imessage-relay" {
           OPEN_WEBUI_CLIENT_ID={{ .OPEN_WEBUI_CLIENT_ID.Value | toJSON }}
           OPEN_WEBUI_CLIENT_SECRET={{ .OPEN_WEBUI_CLIENT_SECRET.Value | toJSON }}
           OPEN_WEBUI_REDIRECT_URI={{ .OPEN_WEBUI_REDIRECT_URI.Value | toJSON }}
+          {{ range $key, $item := . }}{{ if or (eq $key "TRANSCRIPTION_URL") (eq $key "TRANSCRIPTION_MODEL") (eq $key "TRANSCRIPTION_TOKEN") }}
+          {{ $key }}={{ $item.Value | toJSON }}
+          {{ end }}{{ end }}
           {{ end }}
         EOT
       }

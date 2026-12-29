@@ -1,7 +1,7 @@
 """
 title: iMessage attachment display
 description: Put private iMessage files in the displayed reply.
-version: 1.0.0
+version: 1.0.1
 required_open_webui_version: 0.12.0
 """
 
@@ -30,11 +30,10 @@ def _display_blocks(request, message_id):
         lines = []
         if image_id and re.fullmatch(FILE_ID, image_id):
             lines.append(f"![iMessage photo](/api/v1/files/{image_id}/content)")
-        if record.get("kind") == "pdf":
-            lines.append(f"[Open PDF]({original})")
-        elif record.get("kind") == "video":
+        if record.get("kind") == "video":
             lines.append(f"[Play video]({original})")
-        lines.append(f"[Download original]({original}?attachment=true)")
+        if image_id != original_id:
+            lines.append(f"[Download original]({original}?attachment=true)")
         blocks[marker] = "\n\n" + "\n\n".join(lines) + "\n\n"
     return blocks
 
@@ -237,6 +236,10 @@ def _saved_display(texts, blocks):
 
 
 class Filter:
+    async def inlet(self, body):
+        # Open WebUI collects files for retrieval before the provider request hook.
+        return await self.request(body)
+
     async def request(self, body, __request__=None):
         if __request__ is not None:
             __request__.state.imessage_attachment_filter_enabled = True

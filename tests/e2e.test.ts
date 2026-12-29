@@ -1179,6 +1179,12 @@ describe("http transport", () => {
     expect(response.headers.get("content-disposition")).toBe("attachment; filename*=UTF-8''photo-%C3%A9.png");
     expect(response.headers.get("content-length")).toBe(String(Buffer.byteLength("synthetic attachment bytes")));
     expect(await response.text()).toBe("synthetic attachment bytes");
+    const audioPreview = await download(1, { variant: "audio-preview" });
+    expect(audioPreview.status).toBe(415);
+    expect(await audioPreview.json()).toEqual({ error: "attachment_preview_unavailable" });
+    const unauthorizedAudioPreview = await download(1, { variant: "audio-preview", headers: { authorization: "" } });
+    expect(unauthorizedAudioPreview.status).toBe(401);
+    await unauthorizedAudioPreview.json();
     const largeResponse = await download(6);
     expect(largeResponse.status).toBe(200);
     expect(largeResponse.headers.get("content-type")).toBe("video/mp4");

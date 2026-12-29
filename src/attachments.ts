@@ -4,8 +4,8 @@
 // Attachments directory, size and pixel counts are capped before any bytes
 // are decoded, images are re-encoded through sips rather than parsed in
 // process, and the metadata sips itself can embed (EXIF GPS, device info) is
-// stripped from the JPEG we hand back. No PDF, audio or video parsing ships;
-// unsupported types come back as metadata only.
+// stripped from the JPEG we hand back. The private HTTP download route can
+// also use afconvert to make a WAV for a client that cannot play the original.
 
 import { execFile } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
@@ -34,6 +34,8 @@ const TEMP_SWEEP_MAX_AGE_MS = 60 * 60 * 1000; // one hour
 export const ATTACHMENT_DOWNLOAD_LIMIT = 150_000_000;
 const ATTACHMENT_STREAM_LIMIT = 5_000_000_000;
 const ATTACHMENT_PREVIEW_LIMIT = 4 * 1024 * 1024;
+const ATTACHMENT_AUDIO_PREVIEW_LIMIT = 32 * 1024 * 1024;
+const ATTACHMENT_AUDIO_PREVIEW_TIMEOUT_MS = 10_000;
 // Darwin's O_NOFOLLOW_ANY from sys/fcntl.h also rejects symlinks in parent directories.
 const NO_FOLLOW = process.platform === "darwin" ? 0x20000000 : constants.O_NOFOLLOW;
 
@@ -79,16 +81,27 @@ const IMAGE_UTIS = new Set([
 ]);
 
 const DOWNLOAD_MIME_BY_EXTENSION = new Map([
-  [".avif", "image/avif"], [".cr2", "image/x-canon-cr2"], [".cr3", "image/x-canon-cr3"],
+  [".avif", "image/avif"], [".bmp", "image/bmp"], [".cr2", "image/x-canon-cr2"], [".cr3", "image/x-canon-cr3"],
   [".dng", "image/x-adobe-dng"], [".gif", "image/gif"], [".heic", "image/heic"],
-  [".heif", "image/heif"], [".jpeg", "image/jpeg"], [".jpg", "image/jpeg"],
+  [".heif", "image/heif"], [".ico", "image/vnd.microsoft.icon"], [".jpeg", "image/jpeg"], [".jpg", "image/jpeg"],
   [".png", "image/png"], [".tif", "image/tiff"], [".tiff", "image/tiff"], [".webp", "image/webp"],
   [".m4v", "video/mp4"], [".mov", "video/quicktime"], [".mp4", "video/mp4"], [".webm", "video/webm"],
-  [".m4a", "audio/mp4"], [".mp3", "audio/mpeg"], [".wav", "audio/wav"],
+  [".aac", "audio/aac"], [".aif", "audio/aiff"], [".aifc", "audio/aiff"], [".aiff", "audio/aiff"],
+  [".amr", "audio/amr"], [".caf", "audio/x-caf"], [".flac", "audio/flac"], [".m4a", "audio/mp4"],
+  [".mp3", "audio/mpeg"], [".oga", "audio/ogg"], [".ogg", "audio/ogg"], [".opus", "audio/ogg"], [".wav", "audio/wav"],
   [".pdf", "application/pdf"], [".pkpass", "application/vnd.apple.pkpass"],
   [".pkpasses", "application/vnd.apple.pkpasses"],
 ]);
-const DOWNLOAD_MIME_TYPES = new Set(DOWNLOAD_MIME_BY_EXTENSION.values());
+const DOWNLOAD_MIME_TYPES = new Set([...DOWNLOAD_MIME_BY_EXTENSION.values(), "audio/webm"]);
+const DOWNLOAD_MIME_ALIASES = new Map([
+  ["audio/caf", "audio/x-caf"], ["audio/opus", "audio/ogg"], ["audio/wave", "audio/wav"],
+  ["audio/x-aac", "audio/aac"], ["audio/x-aiff", "audio/aiff"], ["audio/x-flac", "audio/flac"],
+  ["audio/x-m4a", "audio/mp4"], ["audio/x-wav", "audio/wav"],
+  ["image/x-icon", "image/vnd.microsoft.icon"], ["image/x-ms-bmp", "image/bmp"],
+]);
+const AUDIO_PREVIEW_EXTENSIONS = new Map([
+  ["audio/x-caf", ".caf"], ["audio/aiff", ".aiff"], ["audio/amr", ".amr"],
+]);
 
 type AttachmentMetadata = Extract<AttachmentContent, { kind: "metadata" }>;
 
@@ -150,17 +163,17 @@ function validatedLongEdge(requested: number | undefined): number {
   return ATTACHMENT_LIMITS.defaultLongEdge;
 }
 
-// Runs sips with no shell, a hard timeout and a kill signal on timeout. The
+// Passes arguments to the executable directly and kills it on timeout. The
 // timeout is derived from a shared per-attachment deadline (not a fresh
 // window per call), so a slow probe leaves less time for the conversion
 // rather than letting the two calls add up past ATTACHMENT_LIMITS.sipsTimeoutMs.
 // Resolves with stdout on a clean exit; rejects on any non-zero exit,
 // timeout, or spawn failure so callers can uniformly report a failure.
-function runSips(sips: string, args: string[], deadline: number): Promise<string> {
+function runMediaTool(tool: string, args: string[], deadline: number): Promise<string> {
   return new Promise((resolve, reject) => {
     const timeout = Math.max(1, deadline - Date.now());
     execFile(
-      sips,
+      tool,
       args,
       { timeout, killSignal: "SIGKILL", maxBuffer: 64 * 1024 },
       (error, stdout) => {
@@ -421,7 +434,7 @@ async function resolveAttachmentPath(
 
 export async function openAttachmentDownload(
   record: AttachmentRecord,
-  variant: "original" | "preview" | "stream" | "inspect",
+  variant: "original" | "preview" | "audio-preview" | "stream" | "inspect",
   options: ReadAttachmentOptions & { range?: string; reference?: string } = {},
 ): Promise<AttachmentDownload> {
   const resolved = await resolveAttachmentPath(record, options);
@@ -448,11 +461,18 @@ export async function openAttachmentDownload(
     const shown = record.transfer_name || record.filename || resolved.file;
     const name = path.posix.basename(shown.replaceAll("\\", "/")).replace(/\p{Cc}/gu, "").trim();
     const fallback = path.basename(resolved.file).replace(/\p{Cc}/gu, "").trim();
-    const filename = Buffer.from(name || fallback || "attachment").subarray(0, 300).toString("utf8");
-    const mimeType = downloadMime(record, filename, resolved.file);
+    const originalName = Buffer.from(name || fallback || "attachment").subarray(0, 300).toString("utf8");
+    const mimeType = downloadMime(record, originalName, resolved.file);
+    const filename = mimeType === "audio/x-caf" && !path.extname(originalName) ? `${originalName}.caf` : originalName;
     if (variant === "preview") {
       if (!isImage(mimeType, record.uti) || !info.size) return metadata("unsupported_type");
       return await previewDownload(handle, info.size, filename, options);
+    }
+    if (variant === "audio-preview") {
+      const extension = AUDIO_PREVIEW_EXTENSIONS.get(mimeType);
+      if (!extension || !info.size || process.platform !== "darwin") return metadata("unsupported_type");
+      if (info.size > ATTACHMENT_AUDIO_PREVIEW_LIMIT) return metadata("conversion_failed");
+      return await previewDownload(handle, info.size, filename, options, extension);
     }
     const range = variant === "stream" && options.range !== undefined ? attachmentRange(options.range, info.size) : undefined;
     if (range === null) return { kind: "range_unsatisfiable", size: info.size };
@@ -479,11 +499,12 @@ function attachmentRange(header: string, size: number): AttachmentRange | null {
 }
 
 function downloadMime(record: AttachmentRecord, filename: string, resolved: string): string {
-  const mime = record.mime_type?.toLowerCase().trim();
+  const declared = record.mime_type?.split(";", 1)[0]?.trim().toLowerCase();
+  const mime = declared && (DOWNLOAD_MIME_ALIASES.get(declared) ?? declared);
   if (mime && DOWNLOAD_MIME_TYPES.has(mime)) return mime;
   return DOWNLOAD_MIME_BY_EXTENSION.get(path.extname(filename).toLowerCase())
     ?? DOWNLOAD_MIME_BY_EXTENSION.get(path.extname(resolved).toLowerCase())
-    ?? "application/octet-stream";
+    ?? (record.uti === "com.apple.coreaudio-format" ? "audio/x-caf" : "application/octet-stream");
 }
 
 async function previewDownload(
@@ -491,17 +512,19 @@ async function previewDownload(
   size: number,
   filename: string,
   options: ReadAttachmentOptions,
+  audioExtension?: string,
 ): Promise<AttachmentMetadata | AttachmentFile> {
   const tempRoot = options.tempRoot ?? path.join(cacheDirectory(), "tmp");
   await ensureSecureTempRoot(tempRoot);
   const directory = await mkdtemp(path.join(tempRoot, TEMP_PREFIX));
   try {
-    // Stage bytes from the confined open file so sips cannot reopen an archive path that changed after validation.
-    const extension = path.extname(filename).match(/^\.[a-z0-9]{1,12}$/iu)?.[0] ?? "";
+    // Stage bytes from the confined open file so a converter can only reopen the staged copy.
+    const extension = audioExtension ?? path.extname(filename).match(/^\.[a-z0-9]{1,12}$/iu)?.[0] ?? "";
     const source = path.join(directory, `source${extension}`);
     await pipeline(handle.createReadStream({ start: 0, end: size - 1, autoClose: false }),
       createWriteStream(source, { flags: "wx", mode: 0o600 }));
     if ((await stat(source)).size !== size) return metadata("unreadable");
+    if (audioExtension) return await convertAudioPreview(source, path.join(directory, "preview.wav"), filename);
     const result = await readImage(source, options.sips ?? "/usr/bin/sips", options);
     if (result.kind !== "image" || result.data.length > ATTACHMENT_PREVIEW_LIMIT) return metadata("conversion_failed");
     return {
@@ -510,6 +533,30 @@ async function previewDownload(
     };
   } finally {
     await rm(directory, { recursive: true, force: true });
+  }
+}
+
+async function convertAudioPreview(source: string, destination: string, filename: string): Promise<AttachmentMetadata | AttachmentFile> {
+  try {
+    // Darwin's shell file limit uses KiB blocks. Set it before exec so an
+    // expanding input cannot make afconvert write past the preview cap.
+    // The shell program is fixed. Staged paths go in quoted arguments.
+    await runMediaTool("/bin/sh", [
+      "-p", "-c", `ulimit -f ${ATTACHMENT_AUDIO_PREVIEW_LIMIT / 1024} || exit 1\nexec /usr/bin/afconvert -f WAVE -d LEF32 "$1" "$2"`,
+      "afconvert", source, destination,
+    ], Date.now() + ATTACHMENT_AUDIO_PREVIEW_TIMEOUT_MS);
+    const { size } = await stat(destination);
+    if (size < 44 || size > ATTACHMENT_AUDIO_PREVIEW_LIMIT) return metadata("conversion_failed");
+    const data = await readFile(destination);
+    if (data.toString("ascii", 0, 4) !== "RIFF" || data.toString("ascii", 8, 12) !== "WAVE") {
+      return metadata("conversion_failed");
+    }
+    return {
+      kind: "download", body: data, length: data.length,
+      filename: `${path.parse(filename).name || "attachment"}.wav`, mimeType: "audio/wav",
+    };
+  } catch {
+    return metadata("conversion_failed");
   }
 }
 
@@ -563,7 +610,7 @@ async function readImage(file: string, sips: string, options: ReadAttachmentOpti
 
   let dimensions: { width: number; height: number } | null;
   try {
-    const output = await runSips(sips, ["-g", "pixelWidth", "-g", "pixelHeight", file], deadline);
+    const output = await runMediaTool(sips, ["-g", "pixelWidth", "-g", "pixelHeight", file], deadline);
     dimensions = parseDimensions(output);
   } catch {
     return metadata("conversion_failed");
@@ -594,7 +641,7 @@ async function readImage(file: string, sips: string, options: ReadAttachmentOpti
     if (longEdge > edge) convertArgs.push("-Z", String(edge));
     convertArgs.push(file, "--out", outFile);
     try {
-      await runSips(sips, convertArgs, deadline);
+      await runMediaTool(sips, convertArgs, deadline);
     } catch {
       return metadata("conversion_failed");
     }
