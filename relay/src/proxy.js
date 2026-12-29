@@ -14,6 +14,93 @@ const REQUEST_ERRORS = {
   request_timeout: 408,
 };
 
+const socketProblems = new Map([
+  ["ENOTFOUND", "backend_dns_not_found"],
+  ["ENODATA", "backend_dns_not_found"],
+  ["EAI_AGAIN", "backend_dns_unavailable"],
+  ["EAI_FAIL", "backend_dns_unavailable"],
+  ["ECONNREFUSED", "backend_connection_refused"],
+  ["ECONNRESET", "backend_connection_reset"],
+  ["EPIPE", "backend_connection_reset"],
+  ["ENETDOWN", "backend_network_unreachable"],
+  ["ENETUNREACH", "backend_network_unreachable"],
+  ["EHOSTDOWN", "backend_network_unreachable"],
+  ["EHOSTUNREACH", "backend_network_unreachable"],
+  ["EPROTO", "backend_tls_failed"],
+  ["ETIMEDOUT", "backend_connection_timeout"],
+]);
+
+const macToolReasons = {
+  backend_mcp_invalid_input: "The Mac MCP tool rejected the request arguments.",
+  backend_mcp_ambiguous_contact: "The Mac MCP tool could not match the contact to a single person.",
+  backend_mcp_privacy_restricted: "The requested operation exceeds the Mac MCP server’s configured privacy setting.",
+  backend_mcp_database_unavailable: "The Mac MCP tool could not access its Messages database.",
+  backend_mcp_database_changed: "The Mac Messages database changed while the MCP tool was reading it. Retry the request.",
+  backend_mcp_unsupported_schema: "The Mac MCP tool encountered an unsupported Messages database schema.",
+  backend_mcp_decode_failed: "The Mac MCP tool could not decode the requested archive data.",
+  backend_mcp_index_too_large: "The Mac MCP tool could not build its search index within the configured memory limit.",
+  backend_mcp_index_building: "The Mac MCP search index is still building.",
+  backend_mcp_query_budget_exceeded: "The Mac MCP tool exceeded its query or response limit.",
+};
+
+const problemReasons = new Map(Object.entries({
+  method_not_allowed: "The MCP endpoint accepts POST requests only.",
+  request_too_large: "The MCP request body exceeded the relay’s 256 KiB limit.",
+  request_timeout: "The client did not finish sending the MCP request before the relay’s body deadline.",
+  client_disconnected: "The client disconnected before the relay could finish the MCP response.",
+  request_content_encoding_unsupported: "The relay only accepts uncompressed MCP request bodies.",
+  request_content_type_unsupported: "The MCP request must use application/json.",
+  backend_dns_not_found: "DNS did not resolve the Mac backend hostname.",
+  backend_dns_unavailable: "DNS temporarily failed to resolve the Mac backend hostname.",
+  backend_connection_refused: "The Mac backend refused the connection. Check that MCP is running and listening on the configured port.",
+  backend_connection_reset: "The connection to the Mac backend closed before the response finished.",
+  backend_network_unreachable: "The relay could not reach the Mac backend network.",
+  backend_tls_failed: "The relay could not complete the TLS handshake with the Mac backend.",
+  backend_connection_timeout: "The network connection to the Mac backend timed out.",
+  backend_connection_failed: "The relay could not connect to the Mac backend.",
+  backend_response_timeout: "The Mac backend did not answer before the relay timeout.",
+  backend_auth_rejected: "The Mac backend denied access. Check its saved bearer token and access settings.",
+  backend_redirected: "The Mac backend redirected the request. Check that the saved URL points directly to MCP.",
+  backend_endpoint_missing: "The Mac backend did not find the requested MCP endpoint. Check the saved backend URL.",
+  backend_rate_limited: "The Mac backend is limiting requests. Retry after it is ready.",
+  backend_http_error: "The Mac backend returned an HTTP error.",
+  backend_invalid_http: "The Mac backend sent an invalid HTTP response.",
+  backend_response_content_type: "The Mac backend returned an unsupported response content type.",
+  backend_response_invalid_json: "The Mac backend returned invalid JSON.",
+  backend_response_too_large: "The Mac backend response exceeded the relay size limit.",
+  backend_mcp_protocol_error: "The Mac MCP backend returned a JSON-RPC error.",
+  backend_mcp_tool_error: "The Mac MCP tool reported an error.",
+  backend_status_invalid: "The Mac backend response did not contain usable server status.",
+  backend_status_rejected: "The Mac backend returned an error for the server status check.",
+  backend_url_denied: "The saved backend URL is invalid for the relay.",
+  host_status_probe_failed: "The relay could not complete the Mac status check.",
+  ...macToolReasons,
+}));
+
+export function backendDiagnostic(code, upstreamStatus) {
+  const reason = problemReasons.get(code);
+  if (!reason) return undefined;
+  const validStatus = Number.isInteger(upstreamStatus) && upstreamStatus >= 100 && upstreamStatus <= 599;
+  return { code, reason, ...(validStatus ? { upstreamStatus } : {}) };
+}
+
+export function backendConnectionProblem(error) {
+  const code = error?.code;
+  if (typeof code === "string") {
+    if (code.startsWith("ERR_SSL_") || code.startsWith("ERR_TLS_")) return "backend_tls_failed";
+    if (code.startsWith("HPE_")) return "backend_invalid_http";
+  }
+  return socketProblems.get(code) ?? "backend_connection_failed";
+}
+
+export function backendHttpProblem(status) {
+  if (status === 401 || status === 403) return "backend_auth_rejected";
+  if (status >= 300 && status < 400) return "backend_redirected";
+  if (status === 404) return "backend_endpoint_missing";
+  if (status === 429) return "backend_rate_limited";
+  return "backend_http_error";
+}
+
 function isJson(contentType) {
   return typeof contentType === "string" && contentType.split(";", 1)[0].trim().toLowerCase() === "application/json";
 }
@@ -36,6 +123,18 @@ function rejectRequest(req, res, code) {
   const headers = { connection: "close" };
   if (code === "method_not_allowed") headers.allow = "POST";
   return errorResponse(res, REQUEST_ERRORS[code], code, headers);
+}
+
+function mcpProblem(body) {
+  for (const reply of Array.isArray(body) ? body : [body]) {
+    if (reply?.jsonrpc !== "2.0") continue;
+    if (reply.error) return "backend_mcp_protocol_error";
+    if (reply.result?.isError !== true) continue;
+    const reason = reply.result.structuredContent?.error?.reason;
+    const code = typeof reason === "string" && reason.length <= 32 ? `backend_mcp_${reason.toLowerCase()}` : undefined;
+    return Object.hasOwn(macToolReasons, code) ? code : "backend_mcp_tool_error";
+  }
+  return undefined;
 }
 
 function readRequest(req) {
@@ -98,7 +197,7 @@ export function requestBackend(url, headers, body, signal, warn = () => {}) {
     });
     upstream.once("error", reject);
     upstream.once("close", () => {
-      if (!receivedResponse) reject(new Error("Backend closed before sending a response."));
+      if (!receivedResponse) reject(Object.assign(new Error("Backend closed before sending a response."), { code: "ECONNRESET" }));
     });
     if (secure) {
       upstream.once("socket", (socket) => {
@@ -117,31 +216,32 @@ async function readResponse(response) {
   const acceptsEmpty = response.statusCode === 202 || response.statusCode === 204;
   if (Number(response.headers["content-length"]) > MAX_RESPONSE_BYTES) {
     response.destroy();
-    return { error: "upstream_response_too_large" };
+    return { error: "upstream_response_too_large", problem: "backend_response_too_large" };
   }
   const json = isJson(response.headers["content-type"]);
   if (!json && !acceptsEmpty) {
     response.destroy();
-    return { error: "upstream_invalid_response" };
+    return { error: "upstream_invalid_response", problem: "backend_response_content_type" };
   }
 
   const chunks = [];
   let size = 0;
   for await (const chunk of response) {
     size += chunk.length;
-    if (size > MAX_RESPONSE_BYTES) return { error: "upstream_response_too_large" };
-    if (size > 0 && !json) return { error: "upstream_invalid_response" };
+    if (size > MAX_RESPONSE_BYTES) return { error: "upstream_response_too_large", problem: "backend_response_too_large" };
+    if (size > 0 && !json) return { error: "upstream_invalid_response", problem: "backend_response_content_type" };
     chunks.push(chunk);
   }
   if (acceptsEmpty && size === 0) return { body: Buffer.alloc(0) };
 
   const body = Buffer.concat(chunks, size);
+  let decoded;
   try {
-    JSON.parse(body.toString("utf8"));
+    decoded = JSON.parse(body.toString("utf8"));
   } catch {
-    return { error: "upstream_invalid_response" };
+    return { error: "upstream_invalid_response", problem: "backend_response_invalid_json" };
   }
-  return { body };
+  return { body, problem: mcpProblem(decoded) };
 }
 
 /**
@@ -150,24 +250,41 @@ async function readResponse(response) {
  * upstream_error, upstream_invalid_response, upstream_response_too_large,
  * upstream_unavailable, or upstream_timeout. Log codes contain no wire values.
  * warn receives only backend_http or backend_untrusted_certificate.
+ * diagnose receives a fixed explanation and, when known, the upstream HTTP status.
  */
-export async function proxyMcp(req, res, backend, warn = () => {}) {
-  if (req.method !== "POST") return rejectRequest(req, res, "method_not_allowed");
+export async function proxyMcp(req, res, backend, warn = () => {}, diagnose = () => {}) {
+  if (req.method !== "POST") {
+    diagnose(backendDiagnostic("method_not_allowed"));
+    return rejectRequest(req, res, "method_not_allowed");
+  }
   const encoding = req.headers["content-encoding"]?.toLowerCase();
-  if (!isJson(req.headers["content-type"]) || (encoding && encoding !== "identity")) {
+  if (encoding && encoding !== "identity") {
+    diagnose(backendDiagnostic("request_content_encoding_unsupported"));
+    return rejectRequest(req, res, "unsupported_media_type");
+  }
+  if (!isJson(req.headers["content-type"])) {
+    diagnose(backendDiagnostic("request_content_type_unsupported"));
     return rejectRequest(req, res, "unsupported_media_type");
   }
   if (Number(req.headers["content-length"] ?? 0) > MAX_REQUEST_BYTES) {
+    diagnose(backendDiagnostic("request_too_large"));
     return rejectRequest(req, res, "request_too_large");
   }
   const request = await readRequest(req);
-  if (request.error === "client_disconnected" || res.destroyed) return "client_disconnected";
-  if (request.error) return rejectRequest(req, res, request.error);
+  if (request.error === "client_disconnected" || res.destroyed) {
+    diagnose(backendDiagnostic("client_disconnected"));
+    return "client_disconnected";
+  }
+  if (request.error) {
+    diagnose(backendDiagnostic(request.error));
+    return rejectRequest(req, res, request.error);
+  }
 
   const disconnected = new AbortController();
   const onClose = () => disconnected.abort();
   res.once("close", onClose);
   const deadline = AbortSignal.timeout(BACKEND_TIMEOUT_MS);
+  let status;
   try {
     const headers = {
       authorization: `Bearer ${backend.token}`,
@@ -182,19 +299,27 @@ export async function proxyMcp(req, res, backend, warn = () => {}) {
 
     const signal = AbortSignal.any([deadline, disconnected.signal]);
     const upstream = await requestBackend(backend.url, headers, request.body, signal, warn);
-    const status = upstream.statusCode;
+    status = upstream.statusCode;
     if (status === 401 || status === 403) {
       upstream.destroy();
+      diagnose(backendDiagnostic(backendHttpProblem(status), status));
       return errorResponse(res, 502, "upstream_auth_failed");
     }
     if ((status >= 300 && status < 400) || status >= 500) {
       upstream.destroy();
+      diagnose(backendDiagnostic(backendHttpProblem(status), status));
       return errorResponse(res, 502, "upstream_error");
     }
 
     const response = await readResponse(upstream);
-    if (response.error) return errorResponse(res, 502, response.error);
-    if (res.destroyed) return "client_disconnected";
+    if (response.error) {
+      diagnose(backendDiagnostic(response.problem, status));
+      return errorResponse(res, 502, response.error);
+    }
+    if (res.destroyed) {
+      diagnose(backendDiagnostic("client_disconnected", status));
+      return "client_disconnected";
+    }
 
     const responseHeaders = {
       "cache-control": "no-store",
@@ -208,10 +333,19 @@ export async function proxyMcp(req, res, backend, warn = () => {}) {
     }
     res.writeHead(status, responseHeaders);
     res.end(response.body);
-    return status >= 200 && status < 300 ? "ok" : "upstream_error";
-  } catch {
-    if (disconnected.signal.aborted || res.destroyed) return "client_disconnected";
-    if (deadline.aborted) return errorResponse(res, 504, "upstream_timeout");
+    if (status >= 200 && status < 300 && !response.problem) return "ok";
+    diagnose(backendDiagnostic(response.problem ?? backendHttpProblem(status), status));
+    return "upstream_error";
+  } catch (error) {
+    if (disconnected.signal.aborted || res.destroyed) {
+      diagnose(backendDiagnostic("client_disconnected", status));
+      return "client_disconnected";
+    }
+    if (deadline.aborted) {
+      diagnose(backendDiagnostic("backend_response_timeout", status));
+      return errorResponse(res, 504, "upstream_timeout");
+    }
+    diagnose(backendDiagnostic(backendConnectionProblem(error), status));
     return errorResponse(res, 502, "upstream_unavailable");
   } finally {
     res.off("close", onClose);

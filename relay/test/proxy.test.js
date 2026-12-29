@@ -6,7 +6,7 @@ import { createServer as createHttpsServer } from "node:https";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { proxyMcp } from "../src/proxy.js";
+import { backendConnectionProblem, backendDiagnostic, proxyMcp } from "../src/proxy.js";
 
 const BACKEND_TOKEN = "synthetic-admin-backend-token-12345";
 const JSON_HEADERS = { "content-type": "application/json" };
@@ -29,10 +29,12 @@ async function startProxy(t, handler, tls) {
   const backendUrl = await serve(t, handler, tls);
   const codes = [];
   const warnings = [];
+  const diagnostics = [];
   const relayUrl = await serve(t, async (req, res) => {
-    codes.push(await proxyMcp(req, res, { url: backendUrl, token: BACKEND_TOKEN }, warning => warnings.push(warning)));
+    codes.push(await proxyMcp(req, res, { url: backendUrl, token: BACKEND_TOKEN },
+      warning => warnings.push(warning), diagnostic => diagnostics.push(diagnostic)));
   });
-  return { codes, warnings, relayUrl, backendUrl };
+  return { codes, warnings, diagnostics, relayUrl, backendUrl };
 }
 
 function post(url, body = MESSAGE, headers = JSON_HEADERS) {
@@ -42,7 +44,7 @@ function post(url, body = MESSAGE, headers = JSON_HEADERS) {
 test("forwards the MCP envelope unmodified and replaces the caller credentials", async (t) => {
   const responseBody = '{ "jsonrpc":"2.0", "id":1, "result":{"tools":[]} }';
   let seen;
-  const { codes, warnings, relayUrl, backendUrl } = await startProxy(t, async (req, res) => {
+  const { codes, warnings, diagnostics, relayUrl, backendUrl } = await startProxy(t, async (req, res) => {
     const chunks = [];
     for await (const chunk of req) chunks.push(chunk);
     seen = { method: req.method, path: req.url, headers: req.headers, body: Buffer.concat(chunks).toString() };
@@ -86,6 +88,7 @@ test("forwards the MCP envelope unmodified and replaces the caller credentials",
   }
   assert.deepEqual(codes, ["ok"]);
   assert.deepEqual(warnings, ["backend_http"]);
+  assert.deepEqual(diagnostics, []);
 });
 
 test("forwards to a self-signed HTTPS backend and warns without changing default TLS verification", async (t) => {
@@ -118,14 +121,20 @@ test("forwards to a self-signed HTTPS backend and warns without changing default
 
 test("preserves empty notifications and JSON protocol failures", async (t) => {
   let count = 0;
-  const { codes, relayUrl } = await startProxy(t, (req, res) => {
+  const toolError = { jsonrpc: "2.0", id: 1, result: {
+    isError: true, structuredContent: { error: { reason: "QUERY_BUDGET_EXCEEDED", message: BACKEND_TOKEN } },
+  } };
+  const { codes, diagnostics, relayUrl } = await startProxy(t, (req, res) => {
     req.resume();
     if (++count === 1) {
       res.writeHead(202).end();
       return;
     }
-    res.writeHead(429, { ...JSON_HEADERS, "retry-after": "60" });
-    res.end('{"error":"rate_limited"}');
+    if (count === 2) {
+      res.writeHead(429, { ...JSON_HEADERS, "retry-after": "60" }).end('{"error":"rate_limited"}');
+      return;
+    }
+    res.writeHead(200, JSON_HEADERS).end(JSON.stringify(toolError));
   });
   const notification = await post(relayUrl, '{"jsonrpc":"2.0","method":"notifications/initialized"}');
   assert.equal(notification.status, 202);
@@ -134,7 +143,14 @@ test("preserves empty notifications and JSON protocol failures", async (t) => {
   assert.equal(rateLimited.status, 429);
   assert.equal(rateLimited.headers.get("retry-after"), "60");
   assert.deepEqual(await rateLimited.json(), { error: "rate_limited" });
-  assert.deepEqual(codes, ["ok", "upstream_error"]);
+  const failedTool = await post(relayUrl);
+  assert.equal(failedTool.status, 200);
+  assert.deepEqual(await failedTool.json(), toolError);
+  assert.deepEqual(codes, ["ok", "upstream_error", "upstream_error"]);
+  assert.deepEqual(diagnostics, [
+    backendDiagnostic("backend_rate_limited", 429), backendDiagnostic("backend_mcp_query_budget_exceeded", 200),
+  ]);
+  assert.ok(!JSON.stringify(diagnostics).includes(BACKEND_TOKEN));
 });
 
 test("keeps backend auth failures, redirect targets and non-JSON responses private", async (t) => {
@@ -144,7 +160,7 @@ test("keeps backend auth failures, redirect targets and non-JSON responses priva
     res.end();
   });
   let responseIndex = 0;
-  const { relayUrl, codes } = await startProxy(t, (req, res) => {
+  const { relayUrl, codes, diagnostics } = await startProxy(t, (req, res) => {
     req.resume();
     const responses = [
       [401, { "www-authenticate": `Bearer secret="${BACKEND_TOKEN}"` }, BACKEND_TOKEN],
@@ -166,11 +182,35 @@ test("keeps backend auth failures, redirect targets and non-JSON responses priva
   }
   assert.equal(redirectCalls, 0);
   assert.deepEqual(codes, errors);
+  assert.deepEqual(diagnostics.map(({ code, upstreamStatus }) => [code, upstreamStatus]), [
+    ["backend_auth_rejected", 401], ["backend_redirected", 307],
+    ["backend_response_content_type", 200], ["backend_response_invalid_json", 200],
+  ]);
+  assert.match(diagnostics[0].reason, /denied access/);
+  assert.ok(!JSON.stringify(diagnostics).includes(BACKEND_TOKEN));
+  assert.ok(!JSON.stringify(diagnostics).includes(redirectUrl));
+});
+
+test("describes backend network errors without forwarding raw exceptions", async (t) => {
+  const { relayUrl, codes, diagnostics } = await startProxy(t, req => req.socket.destroy());
+  const response = await post(relayUrl);
+  assert.equal(response.status, 502);
+  assert.deepEqual(await response.json(), { error: "upstream_unavailable" });
+  assert.deepEqual(codes, ["upstream_unavailable"]);
+  assert.deepEqual(diagnostics, [backendDiagnostic("backend_connection_reset")]);
+  for (const [code, expected] of [
+    ["ENOTFOUND", "backend_dns_not_found"],
+    ["ECONNREFUSED", "backend_connection_refused"],
+    ["ERR_SSL_WRONG_VERSION_NUMBER", "backend_tls_failed"],
+    [BACKEND_TOKEN, "backend_connection_failed"],
+  ]) {
+    assert.equal(backendConnectionProblem({ code, message: BACKEND_TOKEN }), expected);
+  }
 });
 
 test("rejects unsupported methods, encodings and oversized inbound bodies before contacting a backend", async (t) => {
   let calls = 0;
-  const { relayUrl, codes } = await startProxy(t, (req, res) => {
+  const { relayUrl, codes, diagnostics } = await startProxy(t, (req, res) => {
     calls++;
     res.writeHead(202).end();
   });
@@ -194,6 +234,9 @@ test("rejects unsupported methods, encodings and oversized inbound bodies before
   assert.equal(chunkedStatus, 413);
   assert.equal(calls, 0);
   assert.deepEqual(codes, ["method_not_allowed", "unsupported_media_type", "request_too_large", "request_too_large"]);
+  assert.deepEqual(diagnostics.map(entry => entry.code), [
+    "method_not_allowed", "request_content_encoding_unsupported", "request_too_large", "request_too_large",
+  ]);
   await Promise.all([get.body.cancel(), encoded.body.cancel(), tooLarge.body.cancel()]);
 });
 

@@ -9,9 +9,11 @@ const csrf = 'synthetic-session-csrf';
 const backendToken = 'synthetic-token-for-tests-only-123';
 const backendUrl = 'https://mac.example.net/mcp';
 
-async function fixture(t, users = []) {
+async function fixture(t, users = [], storeOverrides = {}) {
   const saved = [];
   const checked = [];
+  const entries = [];
+  const log = entry => entries.push(entry);
   const store = {
     listUsers: () => users.map(({ backendToken, ...user }) => ({ ...user, hasBackendToken: Boolean(backendToken) })),
     saveUser(user) {
@@ -21,16 +23,18 @@ async function fixture(t, users = []) {
       if (index === -1) users.push(next);
       else users[index] = next;
     },
+    ...storeOverrides,
   };
   const server = createServer(async (req, res) => {
     try {
       if (req.url === '/admin/logout') {
-        const verified = await verifyAdminForm(req, csrf);
+        const verified = await verifyAdminForm(req, csrf, log);
         res.writeHead(verified ? 204 : 403).end();
         return;
       }
       await adminPage(req, res, {
         store,
+        log,
         csrfToken: csrf,
         checkHost: email => checked.push(email),
         validateBackendUrl(value) {
@@ -51,7 +55,7 @@ async function fixture(t, users = []) {
     redirect: 'manual',
     body: new URLSearchParams({ action: 'add', email: 'new@example.net', csrf, enabled: '1', ...fields }),
   });
-  return { endpoint, saved, submit, users, checked };
+  return { endpoint, saved, submit, users, checked, entries };
 }
 
 test('admin page lists users, escapes values, and keeps stored tokens out of HTML', async (t) => {
@@ -133,7 +137,7 @@ test('admin adds an unassigned user and can link, edit, rotate, move, or remove 
 });
 
 test('admin rejects invalid input without exposing submitted URL or token', async (t) => {
-  const { saved, submit } = await fixture(t);
+  const { saved, submit, entries } = await fixture(t);
   const invalidUrl = 'https://synthetic-credential@mac.example.net/mcp';
   const invalid = await submit({ backendUrl: invalidUrl, backendToken });
   assert.equal(invalid.status, 400);
@@ -143,6 +147,23 @@ test('admin rejects invalid input without exposing submitted URL or token', asyn
   assert.ok(!html.includes(backendToken));
   assert.equal((await submit({ csrf: 'other-session' })).status, 403);
   assert.equal(saved.length, 0);
+  assert.deepEqual(entries.map(({ code, status }) => [code, status]), [['backend_url_invalid', 400], ['admin_csrf_mismatch', 403]]);
+  assert.match(entries[0].reason, /without credentials, a query, or a fragment/);
+  assert.doesNotMatch(JSON.stringify(entries), /synthetic-credential|synthetic-token|other-session|new@example/);
+});
+
+test('admin logs the failed database operation with no raw error details', async (t) => {
+  const secretError = () => { throw Object.assign(new Error(backendToken), { code: '42501' }); };
+  const { endpoint, submit, entries } = await fixture(t, [], { saveUser: secretError, listActivity: secretError });
+  assert.equal((await submit()).status, 500);
+  assert.equal((await fetch(`${endpoint}?tab=logs`)).status, 503);
+  assert.deepEqual(entries.map(({ level, operation, code }) => [level, operation, code]), [
+    ['error', 'save_assignment', 'insufficient_permissions'],
+    ['error', 'read_activity', 'insufficient_permissions'],
+  ]);
+  assert.match(entries[0].reason, /save the backend assignment.*permission/);
+  assert.match(entries[1].reason, /load the recent relay activity.*permission/);
+  assert.ok(!JSON.stringify(entries).includes(backendToken));
 });
 
 test('admin limits POST body bytes and rejects duplicate fields', async (t) => {
@@ -170,11 +191,12 @@ test('admin limits POST body bytes and rejects duplicate fields', async (t) => {
 });
 
 test('logout verifies the same form token without mutating user mappings', async (t) => {
-  const { endpoint, saved } = await fixture(t);
+  const { endpoint, saved, entries } = await fixture(t);
   async function logout(token) {
     return fetch(`${endpoint}/logout`, { method: 'POST', body: new URLSearchParams({ csrf: token }) });
   }
   assert.equal((await logout('other-session')).status, 403);
   assert.equal((await logout(csrf)).status, 204);
   assert.equal(saved.length, 0);
+  assert.deepEqual(entries.map(({ operation, code }) => [operation, code]), [['sign_out', 'admin_csrf_mismatch']]);
 });

@@ -40,8 +40,9 @@ job "imessage-relay" {
       driver = "docker"
 
       config {
-        image = "ghcr.io/francisschmaltz/imessage-relay:latest"
-        ports = ["http"]
+        image      = "ghcr.io/francisschmaltz/imessage-relay:latest"
+        force_pull = true
+        ports      = ["http"]
       }
 
       env {

@@ -1,4 +1,4 @@
-import { requestBackend } from "./proxy.js";
+import { backendConnectionProblem, backendDiagnostic, backendHttpProblem, requestBackend } from "./proxy.js";
 
 const TIMEOUT_MS = 8_000;
 const MAX_RESPONSE_BYTES = 256 * 1024;
@@ -39,8 +39,14 @@ function safeMegabytes(value) {
 
 export function sanitizeHostStatus(status) {
   const state = states.has(status?.state) ? status.state : "error";
-  if (state === "error" && problems.has(status?.problem)) return { state, problem: status.problem };
-  if (state !== "online") return { state };
+  if (state !== "online") {
+    const { problem, httpStatus } = status ?? {};
+    return {
+      state,
+      ...((problems.has(problem) || backendDiagnostic(problem)) ? { problem } : {}),
+      ...(Number.isInteger(httpStatus) && httpStatus >= 100 && httpStatus <= 599 ? { httpStatus } : {}),
+    };
+  }
   const details = {
     state,
     version: safeVersion(status.version),
@@ -68,20 +74,26 @@ function parseJson(raw) {
 
 async function readReply(response) {
   const type = response.headers["content-type"]?.split(";", 1)[0].trim().toLowerCase();
-  if ((type !== "application/json" && type !== "text/event-stream") ||
-      Number(response.headers["content-length"]) > MAX_RESPONSE_BYTES) {
+  if (type !== "application/json" && type !== "text/event-stream") {
     response.destroy();
-    return undefined;
+    return { problem: "backend_response_content_type" };
+  }
+  if (Number(response.headers["content-length"]) > MAX_RESPONSE_BYTES) {
+    response.destroy();
+    return { problem: "backend_response_too_large" };
   }
   const chunks = [];
   let size = 0;
   for await (const chunk of response) {
     size += chunk.length;
-    if (size > MAX_RESPONSE_BYTES) return undefined;
+    if (size > MAX_RESPONSE_BYTES) return { problem: "backend_response_too_large" };
     chunks.push(chunk);
   }
   const body = Buffer.concat(chunks, size).toString("utf8");
-  if (type === "application/json") return parseJson(body);
+  if (type === "application/json") {
+    const reply = parseJson(body);
+    return reply === undefined ? { problem: "backend_response_invalid_json" } : { reply };
+  }
 
   for (const event of body.split(/\r\n\r\n|\n\n|\r\r/)) {
     const data = event.split(/\r\n|\n|\r/)
@@ -89,9 +101,9 @@ async function readReply(response) {
       .map(line => line.slice(5).replace(/^ /, ""));
     if (!data.length) continue;
     const reply = parseJson(data.join("\n"));
-    if (reply?.id === REQUEST_ID) return reply;
+    if (reply?.id === REQUEST_ID) return { reply };
   }
-  return undefined;
+  return { problem: "backend_status_invalid" };
 }
 
 function megabytes(reported, bytes) {
@@ -99,14 +111,16 @@ function megabytes(reported, bytes) {
 }
 
 function statusFromReply(reply) {
-  if (reply?.jsonrpc !== "2.0" || reply.id !== REQUEST_ID || reply.error) {
-    return { state: "error" };
+  if (reply?.jsonrpc !== "2.0" || reply.id !== REQUEST_ID) {
+    return { state: "error", problem: "backend_status_invalid" };
   }
+  if (reply.error) return { state: "error", problem: "backend_status_rejected" };
   const result = reply.result;
   const firstText = Array.isArray(result?.content) && result.content.find(part => part?.type === "text")?.text;
   const envelope = result?.structuredContent ?? (typeof firstText === "string" ? parseJson(firstText) : undefined);
   if (result?.isError || envelope?.error) {
-    return sanitizeHostStatus({ state: "error", problem: envelope?.error?.reason });
+    const problem = envelope?.error?.reason;
+    return { state: "error", problem: problems.has(problem) ? problem : "backend_status_rejected" };
   }
   const data = envelope?.data;
   const index = data?.index_state;
@@ -129,13 +143,14 @@ function statusFromReply(reply) {
     updateState: data?.update?.status,
     latestVersion: data?.update?.latest_version,
   });
-  return status.version || status.indexState ? status : { state: "error" };
+  return status.version || status.indexState ? status : { state: "error", problem: "backend_status_invalid" };
 }
 
 // The Mac's legacy HTTP endpoint is stateless and accepts one standalone tool call.
 export async function probeHostStatus({ url, token }, { signal, warn } = {}) {
   const timeout = AbortSignal.timeout(TIMEOUT_MS);
   const deadline = signal ? AbortSignal.any([signal, timeout]) : timeout;
+  let httpStatus;
   try {
     const response = await requestBackend(url, {
       authorization: `Bearer ${token}`,
@@ -145,12 +160,17 @@ export async function probeHostStatus({ url, token }, { signal, warn } = {}) {
       "content-length": String(REQUEST_BODY.length),
       "mcp-protocol-version": PROTOCOL_VERSION,
     }, REQUEST_BODY, deadline, warn);
-    if (response.statusCode !== 200) {
+    httpStatus = response.statusCode;
+    if (httpStatus !== 200) {
       response.destroy();
-      return { state: response.statusCode === 401 || response.statusCode === 403 ? "unauthorized" : "error" };
+      const state = httpStatus === 401 || httpStatus === 403 ? "unauthorized" : "error";
+      return sanitizeHostStatus({ state, problem: backendHttpProblem(httpStatus), httpStatus });
     }
-    return statusFromReply(await readReply(response));
-  } catch {
-    return { state: "unreachable" };
+    const { reply, problem } = await readReply(response);
+    const status = problem ? { state: "error", problem } : statusFromReply(reply);
+    return sanitizeHostStatus({ ...status, httpStatus });
+  } catch (error) {
+    const problem = timeout.aborted ? "backend_response_timeout" : backendConnectionProblem(error);
+    return sanitizeHostStatus({ state: "unreachable", problem, httpStatus });
   }
 }

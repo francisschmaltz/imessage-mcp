@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { createHash, generateKeyPairSync, sign } from 'node:crypto';
 import { test } from 'node:test';
-import { createDuo } from '../src/duo.js';
+import { createDuo, duoFailure } from '../src/duo.js';
 
 const issuer = 'https://duo.example.net/oidc/synthetic';
 const redirectUri = 'https://relay.example.net/oauth/duo/callback';
@@ -17,7 +17,10 @@ function signIdToken(payload, kid) {
   return `${input}.${sign('RSA-SHA256', Buffer.from(input), privateKey).toString('base64url')}`;
 }
 
-function mockProvider({ metadata = {}, claims = {}, userInfo = {}, kid = jwk.kid } = {}) {
+function mockProvider({
+  metadata = {}, claims = {}, userInfo = {}, kid = jwk.kid, configuredIssuer = issuer,
+  discoveryUrl = `${issuer}/.well-known/openid-configuration`, tokenError, responses = new Map(),
+} = {}) {
   const requests = [];
   let nonce;
   async function customFetch(input, init) {
@@ -25,7 +28,8 @@ function mockProvider({ metadata = {}, claims = {}, userInfo = {}, kid = jwk.kid
     const body = init.body ? new URLSearchParams(init.body) : null;
     const headers = new Headers(init.headers);
     requests.push({ url, body, headers });
-    if (url === `${issuer}/.well-known/openid-configuration`) {
+    if (responses.has(url)) return responses.get(url)();
+    if (url === discoveryUrl) {
       return Response.json({
         issuer,
         authorization_endpoint: `${issuer}/authorize`,
@@ -41,6 +45,7 @@ function mockProvider({ metadata = {}, claims = {}, userInfo = {}, kid = jwk.kid
       });
     }
     if (url === `${issuer}/token`) {
+      if (tokenError) return Response.json(tokenError, { status: 401 });
       const now = Math.floor(Date.now() / 1_000);
       const idToken = signIdToken({
         iss: issuer, sub: subject, aud: clientId, iat: now, exp: now + 60, nonce, email: ' User@Example.NET ',
@@ -55,7 +60,7 @@ function mockProvider({ metadata = {}, claims = {}, userInfo = {}, kid = jwk.kid
 
   return {
     requests,
-    create: () => createDuo({ issuer, clientId, clientSecret, redirectUri }, { customFetch }),
+    create: () => createDuo({ issuer: configuredIssuer, clientId, clientSecret, redirectUri }, { customFetch }),
     callback(flow, state = flow.state) {
       nonce = flow.nonce;
       const url = new URL(redirectUri);
@@ -121,16 +126,92 @@ test('Duo rejects the wrong state before making a token request', async () => {
   const mock = mockProvider();
   const duo = await mock.create();
   const flow = await duo.begin();
-  await assert.rejects(duo.complete(mock.callback(flow, 'other-state'), flow), /Duo sign-in could not be verified/);
+  await assert.rejects(duo.complete(mock.callback(flow, 'other-state'), flow), error => duoFailure(error).code === 'duo_callback_invalid');
   assert.equal(mock.requests.length, 1);
 });
 
 test('Duo rejects mismatched discovery metadata', async () => {
-  for (const metadata of [
-    { issuer: 'https://other.example.net/oidc/synthetic' },
-    { token_endpoint: 'https://other.example.net/token' },
-    { code_challenge_methods_supported: ['plain'] },
+  for (const [metadata, code, missing] of [
+    [{ issuer: 'https://other.example.net/oidc/synthetic' }, 'duo_issuer_mismatch'],
+    [{ token_endpoint: 'https://other.example.net/token' }, 'duo_endpoint_invalid'],
+    [{ code_challenge_methods_supported: ['plain'] }, 'duo_discovery_invalid', /PKCE S256/],
+    [{ scopes_supported: ['openid'] }, 'duo_discovery_invalid', /the email scope/],
   ]) {
-    await assert.rejects(mockProvider({ metadata }).create(), /^Error: Duo OIDC configuration could not be verified\.$/);
+    await assert.rejects(mockProvider({ metadata }).create(), error => {
+      const failure = duoFailure(error);
+      assert.equal(failure.code, code);
+      if (missing) assert.match(failure.reason, missing);
+      return true;
+    });
   }
+});
+
+test('Duo accepts a root issuer or direct discovery URL and binds sign-in to the advertised issuer', async () => {
+  const rootIssuer = new URL(issuer).origin;
+  const rootDiscovery = `${rootIssuer}/.well-known/openid-configuration`;
+  const directDiscovery = `${issuer}/.well-known/openid-configuration`;
+  for (const [configuredIssuer, discoveryUrl, advertisedIssuer] of [
+    [`${rootIssuer}/`, rootDiscovery, rootIssuer],
+    [directDiscovery, directDiscovery, issuer],
+  ]) {
+    const mock = mockProvider({
+      configuredIssuer, discoveryUrl, metadata: { issuer: advertisedIssuer }, claims: { iss: advertisedIssuer },
+    });
+    const duo = await mock.create();
+    const flow = await duo.begin();
+    assert.equal(new URL(flow.authorizationUrl).searchParams.get('client_id'), clientId);
+    assert.equal((await duo.complete(mock.callback(flow), flow)).issuer, advertisedIssuer);
+  }
+  const malicious = mockProvider({ configuredIssuer: directDiscovery, metadata: { issuer: 'https://other.example.net' } });
+  await assert.rejects(malicious.create(), error => duoFailure(error).code === 'duo_issuer_mismatch');
+});
+
+test('Duo accepts JSON metadata at a custom path and restores the token and signing-key transport', async () => {
+  const discoveryUrl = `${new URL(issuer).origin}/provider/metadata.json`;
+  const derivedUrl = `${discoveryUrl}/.well-known/openid-configuration`;
+  for (const status of [404, 405]) {
+    const mock = mockProvider({
+      configuredIssuer: discoveryUrl, discoveryUrl,
+      responses: new Map([[derivedUrl, () => new Response(null, { status })]]),
+    });
+    const duo = await mock.create();
+    const flow = await duo.begin();
+    assert.equal((await duo.complete(mock.callback(flow), flow)).issuer, issuer);
+    assert.deepEqual(mock.requests.map(request => request.url), [derivedUrl, discoveryUrl, `${issuer}/token`, `${issuer}/jwks`]);
+    assert.equal(mock.requests[1].headers.has('authorization'), false);
+  }
+});
+
+test('Duo custom metadata fallback rejects HTML and a foreign issuer, and does not retry other HTTP failures', async () => {
+  const discoveryUrl = `${new URL(issuer).origin}/provider/login`;
+  const derivedUrl = `${discoveryUrl}/.well-known/openid-configuration`;
+  const cases = [
+    [404, new Map([[discoveryUrl, () => new Response('<html>Sign in</html>', { headers: { 'content-type': 'text/html' } })]]), {}, 'duo_discovery_invalid', 2],
+    [404, new Map(), { issuer: 'https://other.example.net' }, 'duo_issuer_mismatch', 2],
+    [403, new Map(), {}, 'duo_discovery_http_error', 1],
+  ];
+  for (const [status, responses, metadata, code, requests] of cases) {
+    responses.set(derivedUrl, () => new Response(null, { status }));
+    const mock = mockProvider({ configuredIssuer: discoveryUrl, discoveryUrl, metadata, responses });
+    await assert.rejects(mock.create(), error => duoFailure(error).code === code);
+    assert.equal(mock.requests.length, requests);
+  }
+});
+
+test('Duo diagnostics report the upstream status and reject raw provider details', async () => {
+  const privateDetail = 'synthetic-provider-secret';
+  const offline = await createDuo({ issuer, clientId, clientSecret, redirectUri }, {
+    customFetch: async () => new Response(privateDetail, { status: 404 }),
+  }).catch(error => duoFailure(error));
+  assert.equal(offline.code, 'duo_discovery_http_error');
+  assert.equal(offline.upstreamStatus, 404);
+  assert.doesNotMatch(JSON.stringify(offline), /synthetic-provider-secret/);
+
+  const mock = mockProvider({ tokenError: { error: 'invalid_client', error_description: privateDetail } });
+  const duo = await mock.create();
+  const flow = await duo.begin();
+  const invalidClient = await duo.complete(mock.callback(flow), flow).catch(error => duoFailure(error));
+  assert.equal(invalidClient.code, 'duo_client_auth_failed');
+  assert.equal(invalidClient.upstreamStatus, 401);
+  assert.doesNotMatch(JSON.stringify(invalidClient), /synthetic-provider-secret/);
 });

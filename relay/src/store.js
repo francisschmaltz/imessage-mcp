@@ -139,7 +139,9 @@ export async function openStore(pool, stateKey) {
       try {
         if (unseal(keyCheck.value, ["key_check"]) !== true) throw new Error();
       } catch {
-        throw new Error("The relay state key does not match this database.");
+        throw Object.assign(new Error("The relay state key does not match this database."), {
+          code: "DATABASE_STATE_KEY_MISMATCH",
+        });
       }
     });
   } catch (error) {
@@ -234,9 +236,15 @@ export async function openStore(pool, stateKey) {
     });
   }
 
-  async function bindIdentity({ email, issuer, subject }, { admin = false } = {}) {
+  async function bindIdentity({ email, issuer, subject }, { admin = false, onDenied } = {}) {
+    function deny(code) {
+      onDenied?.(code);
+      return undefined;
+    }
     const address = normalizeEmail(email);
-    if (!address || typeof issuer !== "string" || !issuer || typeof subject !== "string" || !subject) return undefined;
+    if (!address || typeof issuer !== "string" || !issuer || typeof subject !== "string" || !subject) {
+      return deny("duo_identity_invalid");
+    }
 
     try {
       return await transaction(pool, async (client) => {
@@ -244,15 +252,19 @@ export async function openStore(pool, stateKey) {
         const { rows: [existing] } = await client.query(
           "SELECT id, email, enabled, backend_url, issuer, subject FROM relay_users WHERE email = $1 FOR UPDATE", [address],
         );
-        if (!existing || (!admin && (!existing.enabled || !existing.backend_url))) return undefined;
-        if (existing.issuer && (existing.issuer !== issuer || existing.subject !== subject)) return undefined;
+        if (!existing) return deny("account_not_invited");
+        if (!admin && !existing.enabled) return deny("account_disabled");
+        if (!admin && !existing.backend_url) return deny("account_backend_missing");
+        if (existing.issuer && (existing.issuer !== issuer || existing.subject !== subject)) {
+          return deny("duo_identity_changed");
+        }
         if (!existing.issuer) {
           await client.query("UPDATE relay_users SET issuer = $1, subject = $2 WHERE id = $3", [issuer, subject, existing.id]);
         }
         return { id: existing.id, email: existing.email };
       });
     } catch (error) {
-      if (error.code === "23505" && error.constraint === "relay_users_identity") return undefined;
+      if (error.code === "23505" && error.constraint === "relay_users_identity") return deny("duo_identity_already_linked");
       throw error;
     }
   }
@@ -264,21 +276,26 @@ export async function openStore(pool, stateKey) {
     return row && { id: row.id, email: row.email, enabled: row.enabled, backendUrl: row.backend_url };
   }
 
-  async function findBackend(id, bearer) {
+  async function findBackend(id, bearer, onDenied) {
     const token = index("AccessToken", bearer);
     if (bearer !== undefined && !token) return undefined;
     const { rows: [row] } = await pool.query(`
-      SELECT id, backend_url, backend_secret FROM relay_users
-      WHERE id = $1 AND enabled AND backend_url IS NOT NULL AND ($2::text IS NULL OR EXISTS (
+      SELECT id, enabled, backend_url, backend_secret, ($2::text IS NULL OR EXISTS (
         SELECT 1 FROM relay_oauth_records AS token
         JOIN relay_oauth_records AS grant_record ON grant_record.model = 'Grant'
           AND grant_record.id = token.grant_id AND grant_record.account = token.account
           AND (grant_record.expires_at IS NULL OR grant_record.expires_at > clock_timestamp())
         WHERE token.model = 'AccessToken' AND token.id = $2 AND token.account = $3
           AND (token.expires_at IS NULL OR token.expires_at > clock_timestamp())
-      ))
+      )) AS grant_active
+      FROM relay_users WHERE id = $1
     `, [id, token, index("account", id)]);
-    if (!row) return undefined;
+    const denial = !row ? "account_not_invited" : !row.enabled ? "account_disabled"
+      : !row.backend_url ? "account_backend_missing" : !row.grant_active ? "mcp_grant_inactive" : undefined;
+    if (denial) {
+      onDenied?.(denial);
+      return undefined;
+    }
     return { url: row.backend_url, token: unseal(row.backend_secret, ["backend", row.id, row.backend_url]) };
   }
 

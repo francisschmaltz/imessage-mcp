@@ -1,3 +1,5 @@
+import { postgresFailure } from "./startup-diagnostics.js";
+
 export const ACTIVITY_LIMIT = 100;
 
 const results = new Map([
@@ -38,9 +40,9 @@ export function createActivityLogger({ store, log }) {
   async function writePending() {
     try {
       while (pending.length) await store.appendActivity(pending.shift());
-    } catch {
+    } catch (error) {
       pending.length = 0;
-      log({ event: "storage", result: "activity_write_failed" });
+      log({ event: "storage", result: "activity_write_failed", operation: "save recent admin activity", ...postgresFailure(error) });
     } finally {
       writer = undefined;
     }

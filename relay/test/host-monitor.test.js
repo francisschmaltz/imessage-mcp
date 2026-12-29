@@ -86,3 +86,37 @@ test("stops active checks and drops pending work on shutdown", async () => {
   monitor.checkHost(mailbox);
   await monitor.stop();
 });
+
+test("distinguishes status storage failures and keeps routine backend failures in the saved status", async t => {
+  const logs = [];
+  const statuses = [];
+  const failure = new Error(`Do not print ${mailbox}`);
+  const store = {
+    async listHostChecks() { throw failure; },
+    async getHostCheck(email) {
+      if (email === "load") throw failure;
+      return { email, url: "https://mac.example.test/mcp" };
+    },
+    async recordHostStatus(check, status) {
+      if (check.email === "save") throw failure;
+      statuses.push(status);
+    },
+  };
+  const offline = { state: "unreachable", problem: "backend_connection_refused" };
+  const monitor = createHostMonitor({
+    store, probe: async () => offline, validateBackendUrl: () => {}, log: entry => logs.push(entry),
+  });
+  t.after(() => monitor.stop());
+  monitor.start();
+  monitor.checkHost("load");
+  monitor.checkHost("save");
+  monitor.checkHost(mailbox);
+  await flushChecks();
+
+  assert.deepEqual(statuses, [offline]);
+  assert.deepEqual(logs.map(entry => entry.code).sort(), [
+    "host_assignment_read_failed", "host_assignments_list_failed", "host_status_save_failed",
+  ]);
+  assert.ok(logs.every(entry => entry.level === "error" && entry.reason.includes("PostgreSQL")));
+  assert.ok(!JSON.stringify(logs).includes(mailbox));
+});

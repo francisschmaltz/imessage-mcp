@@ -198,6 +198,7 @@ test("one Open WebUI client gets isolated grants with shared state, refresh and 
   const res = await callMcp(client);
   assert.equal(res.status, 401);
   assert.match(res.headers.get("www-authenticate"), /oauth-protected-resource\/mcp/);
+  assert.match(logs.find(entry => entry.code === "mcp_bearer_missing")?.reason ?? "", /did not include a bearer token/);
   const meta = await (await client("/.well-known/oauth-protected-resource/mcp")).json();
   assert.deepEqual(meta.authorization_servers, [origin]);
   assert.equal(meta.resource, resource);
@@ -259,13 +260,16 @@ test("one Open WebUI client gets isolated grants with shared state, refresh and 
   await store.saveUser({ email: "invited@example.test", enabled: true });
   assert.equal((await connect(client, "invited")).location.searchParams.get("error"), "access_denied");
   assert.equal(macRequests.length, 2);
+  assert.match(logs.find(entry => entry.code === "account_not_invited")?.reason ?? "", /has not been added/);
+  assert.match(logs.find(entry => entry.code === "account_backend_missing")?.reason ?? "", /no Mac backend assigned/);
   await drainActivity();
 });
 
 test("Duo admin login, CSRF-protected logout and non-admin denial", databaseTest, async t => {
-  const { endpoint, store, drainActivity } = await start(t);
+  const { endpoint, store, logs, drainActivity } = await start(t);
   const client = browser(endpoint);
   assert.equal((await followDuo(client, await client("/admin"), "first")).status, 403);
+  assert.match(logs.find(entry => entry.code === "admin_not_allowed")?.reason ?? "", /ADMIN_EMAILS/);
   const callback = await followDuo(client, await client("/admin"), "admin");
   assert.equal(callback.headers.get("location"), "/admin");
   const page = await client("/admin");

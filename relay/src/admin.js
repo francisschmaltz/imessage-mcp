@@ -1,5 +1,7 @@
 import { createHash, timingSafeEqual } from 'node:crypto';
-import { normalizeEmail } from './config.js';
+import { backendUrlFailure, normalizeEmail } from './config.js';
+import { backendDiagnostic } from './proxy.js';
+import { postgresFailure } from './startup-diagnostics.js';
 
 const MAX_FORM_BYTES = 24 * 1024;
 const LOGS_PATH = '/admin?tab=logs';
@@ -214,10 +216,47 @@ const privateHeaders = {
 };
 
 class FormError extends Error {
-  constructor(status, message) {
+  constructor(status, code, message, reason = message) {
     super(message);
     this.status = status;
+    this.code = code;
+    this.reason = reason;
   }
+}
+
+class AdminStoreError extends Error {
+  constructor(operation, cause) {
+    super('An admin storage operation failed.', { cause });
+    this.operation = operation;
+  }
+}
+
+async function adminStore(operation, work) {
+  try {
+    return await work();
+  } catch (error) {
+    throw new AdminStoreError(operation, error);
+  }
+}
+
+const adminStoreActions = {
+  list_users: 'load the admin user list',
+  read_assignment: 'read the current backend assignment before saving',
+  save_assignment: 'save the backend assignment',
+  read_activity: 'load the recent relay activity',
+};
+
+function logAdminStoreFailure(log, operation, error, status) {
+  const { code, reason, errorCode } = postgresFailure(error, 'query');
+  log({
+    event: 'admin_request', result: 'storage_failed', level: 'error', operation, status, errorCode,
+    code: code === 'storage_query_failed' ? `${operation}_failed` : code,
+    reason: `The relay could not ${adminStoreActions[operation]}. ${reason}`,
+  });
+}
+
+function logFormRejection(log, operation, error, status = error.status) {
+  log({ event: 'admin_request', result: 'form_rejected', level: 'warn', operation, status, code: error.code, reason: error.reason });
 }
 
 function escapeHtml(value) {
@@ -272,8 +311,10 @@ function hostSummary({ backendUrl, hostStatus }) {
 function hostDetail(status) {
   if (!status) return '';
   if (status.state !== 'online') {
-    const problem = hostProblemLabels[status.problem];
-    return problem ? `<p class="host-detail host-problem">${escapeHtml(problem)}</p>` : '';
+    const problem = Object.hasOwn(hostProblemLabels, status.problem) ? hostProblemLabels[status.problem]
+      : backendDiagnostic(status.problem, status.httpStatus)?.reason;
+    const details = [problem, status.httpStatus && `HTTP ${status.httpStatus}`].filter(Boolean).join(' · ');
+    return details ? `<p class="host-detail host-problem">${escapeHtml(details)}</p>` : '';
   }
   const {
     version, updateState, latestVersion, indexState, indexProgress, indexedMessages, totalMessages,
@@ -342,11 +383,12 @@ function activityRow({ time, email, event, result, status, durationMs, warning }
   </tr>`;
 }
 
-async function renderLogs(res, csrf, store) {
+async function renderLogs(res, csrf, store, log) {
   let entries;
   try {
     entries = await store.listActivity();
-  } catch {
+  } catch (error) {
+    logAdminStoreFailure(log, 'read_activity', error, 503);
     render(res, csrf, '<p role="alert">Logs are temporarily unavailable.</p>', { logs: true, status: 503 });
     return;
   }
@@ -395,10 +437,11 @@ function render(res, csrf, content, { status = 200, close, logs = false } = {}) 
 async function readForm(req) {
   const mediaType = req.headers['content-type']?.split(';', 1)[0].trim().toLowerCase();
   if (mediaType !== 'application/x-www-form-urlencoded') {
-    throw new FormError(415, 'Submit the form from the admin page.');
+    throw new FormError(415, 'admin_form_content_type', 'Submit the form from the admin page.',
+      'The admin form must be sent as application/x-www-form-urlencoded.');
   }
   if (Number(req.headers['content-length']) > MAX_FORM_BYTES) {
-    throw new FormError(413, 'The form is too large.');
+    throw new FormError(413, 'admin_form_too_large', 'The form is too large.', `The admin form exceeds the ${MAX_FORM_BYTES} byte limit.`);
   }
 
   const chunks = [];
@@ -406,13 +449,16 @@ async function readForm(req) {
   // Leave the connection available for the 413 response if the request exceeds the limit.
   for await (const chunk of req.iterator({ destroyOnReturn: false })) {
     size += chunk.length;
-    if (size > MAX_FORM_BYTES) throw new FormError(413, 'The form is too large.');
+    if (size > MAX_FORM_BYTES) {
+      throw new FormError(413, 'admin_form_too_large', 'The form is too large.', `The admin form exceeds the ${MAX_FORM_BYTES} byte limit.`);
+    }
     chunks.push(chunk);
   }
 
   const form = new URLSearchParams(Buffer.concat(chunks).toString('utf8'));
   if (new Set(form.keys()).size !== form.size) {
-    throw new FormError(400, 'Submit one value for each field.');
+    throw new FormError(400, 'admin_form_duplicate_field', 'Submit one value for each field.',
+      'The admin form submitted a field more than once.');
   }
   return form;
 }
@@ -426,18 +472,22 @@ function validCsrf(supplied, expected) {
 
 async function readVerifiedForm(req, csrfToken) {
   const form = await readForm(req);
-  if (!validCsrf(form.get('csrf'), csrfToken)) {
-    throw new FormError(403, 'The form expired. Reload the page and try again.');
+  const supplied = form.get('csrf');
+  if (!validCsrf(supplied, csrfToken)) {
+    throw new FormError(403, supplied ? 'admin_csrf_mismatch' : 'admin_csrf_missing', 'The form expired. Reload the page and try again.',
+      supplied ? 'The form verification token does not match the current admin session. Reload the page and retry.'
+        : 'The admin form did not include its verification token. Reload the page and retry.');
   }
   return form;
 }
 
-export async function verifyAdminForm(req, csrfToken) {
+export async function verifyAdminForm(req, csrfToken, log = () => {}) {
   try {
     await readVerifiedForm(req, csrfToken);
     return true;
   } catch (error) {
     if (!(error instanceof FormError)) throw error;
+    logFormRejection(log, 'sign_out', error, 403);
     req.resume();
     return false;
   }
@@ -449,45 +499,56 @@ async function saveUser(form, { store, validateBackendUrl, checkHost }) {
   const url = (form.get('backendUrl') ?? '').trim();
   const backendToken = form.get('backendToken') || undefined;
   if (!email) {
-    throw new FormError(400, 'Enter a valid email address.');
+    throw new FormError(400, 'admin_email_invalid', 'Enter a valid email address.', 'The admin form is missing a valid email address.');
   }
   if (backendToken && !url) {
-    throw new FormError(400, 'Enter a backend URL or clear the token field to save without a backend.');
+    throw new FormError(400, 'admin_backend_url_missing', 'Enter a backend URL or clear the token field to save without a backend.');
   }
   if (backendToken && !/^[!-~]{32,4096}$/.test(backendToken)) {
-    throw new FormError(400, 'Enter a bearer token of 32 to 4096 printable characters without spaces.');
+    throw new FormError(400, 'admin_bearer_token_format', 'Enter a bearer token of 32 to 4096 printable characters without spaces.');
   }
   let backendUrl = null;
   if (url) {
-    if (url.length > 2048) throw new FormError(400, 'Enter a shorter MCP URL.');
+    if (url.length > 2048) {
+      throw new FormError(400, 'admin_backend_url_too_long', 'Enter a shorter MCP URL.', 'The backend URL exceeds 2048 characters.');
+    }
     try {
       backendUrl = await validateBackendUrl(url);
-    } catch {
-      throw new FormError(400, 'Enter an HTTP or HTTPS backend URL ending in /mcp.');
+    } catch (error) {
+      const { code, reason } = backendUrlFailure(error);
+      throw new FormError(400, code, 'Enter an HTTP or HTTPS backend URL ending in /mcp.', reason);
     }
   }
 
-  const previous = (await store.listUsers()).find((user) => user.email === email);
-  if (action !== 'add' && action !== 'edit') throw new FormError(400, 'Select a user to update.');
-  if (action === 'add' && previous) throw new FormError(409, 'This email already has a user. Edit the existing entry.');
-  if (action === 'edit' && !previous) throw new FormError(404, 'This user could not be found.');
-  if (backendUrl && !backendToken && (previous?.backendUrl !== backendUrl || !previous?.hasBackendToken)) {
-    throw new FormError(400, 'Enter a bearer token when linking or moving a backend.');
+  const previous = (await adminStore('read_assignment', () => store.listUsers())).find((user) => user.email === email);
+  if (action !== 'add' && action !== 'edit') {
+    throw new FormError(400, 'admin_form_action_invalid', 'Select a user to update.', 'The admin form did not specify a valid add or edit action.');
   }
-  await store.saveUser({ email, enabled: form.get('enabled') === '1', backendUrl, backendToken });
+  if (action === 'add' && previous) {
+    throw new FormError(409, 'admin_assignment_exists', 'This email already has a user. Edit the existing entry.');
+  }
+  if (action === 'edit' && !previous) {
+    throw new FormError(404, 'admin_assignment_not_found', 'This user could not be found.', 'The backend assignment being edited no longer exists.');
+  }
+  if (backendUrl && !backendToken && (previous?.backendUrl !== backendUrl || !previous?.hasBackendToken)) {
+    throw new FormError(400, 'admin_bearer_token_required', 'Enter a bearer token when linking or moving a backend.');
+  }
+  await adminStore('save_assignment', () => store.saveUser({ email, enabled: form.get('enabled') === '1', backendUrl, backendToken }));
   if (backendUrl) checkHost?.(email);
 }
 
-export async function adminPage(req, res, options) {
+async function handleAdminPage(req, res, options, log) {
   const { store, csrfToken } = options;
   const csrf = `<input type="hidden" name="csrf" value="${escapeHtml(csrfToken)}">`;
   if (req.method === 'GET') {
     const { searchParams } = new URL(req.url, 'http://localhost');
-    if (searchParams.get('tab') === 'logs') await renderLogs(res, csrf, store);
-    else renderUsers(res, csrf, await store.listUsers(), { saved: searchParams.get('saved') === '1' });
+    if (searchParams.get('tab') === 'logs') await renderLogs(res, csrf, store, log);
+    else renderUsers(res, csrf, await adminStore('list_users', () => store.listUsers()), { saved: searchParams.get('saved') === '1' });
     return;
   }
   if (req.method !== 'POST') {
+    log({ event: 'admin_request', result: 'method_rejected', level: 'warn', operation: 'admin_page', status: 405,
+      code: 'admin_method_invalid', reason: 'The admin page accepts GET to view and POST to save assignments.' });
     res.writeHead(405, { ...privateHeaders, allow: 'GET, POST' });
     res.end();
     return;
@@ -498,12 +559,25 @@ export async function adminPage(req, res, options) {
     await saveUser(form, options);
   } catch (error) {
     if (!(error instanceof FormError)) throw error;
+    logFormRejection(log, 'save_assignment', error);
     const close = error.status === 413 || error.status === 415;
     if (close) req.resume();
-    renderUsers(res, csrf, await store.listUsers(), { status: error.status, notice: error.message, close });
+    renderUsers(res, csrf, await adminStore('list_users', () => store.listUsers()), { status: error.status, notice: error.message, close });
     return;
   }
 
   res.writeHead(303, { ...privateHeaders, location: '/admin?saved=1' });
   res.end();
+}
+
+export async function adminPage(req, res, options) {
+  const { log = () => {} } = options;
+  try {
+    await handleAdminPage(req, res, options, log);
+  } catch (error) {
+    if (!(error instanceof AdminStoreError)) throw error;
+    logAdminStoreFailure(log, error.operation, error.cause, 500);
+    res.writeHead(500, { ...privateHeaders, 'content-type': 'application/json', connection: 'close' });
+    res.end(JSON.stringify({ error: 'internal_error' }));
+  }
 }

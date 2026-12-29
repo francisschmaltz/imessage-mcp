@@ -1,4 +1,5 @@
 import { probeHostStatus } from "./host-status.js";
+import { backendDiagnostic } from "./proxy.js";
 
 const CHECK_INTERVAL_MS = 15 * 60_000;
 const MAX_RUNNING_CHECKS = 4;
@@ -11,18 +12,42 @@ export function createHostMonitor({ store, validateBackendUrl, log, probe = prob
   let timer;
   let scan;
 
-  async function runCheck(email) {
-    const backend = await store.getHostCheck(email);
-    if (!backend || signal.aborted) return;
+  function report(result, code, reason) {
+    if (!signal.aborted) log({ event: "host_status", level: "error", result, code, reason });
+  }
 
-    let status;
+  async function inspectBackend(backend) {
     try {
       validateBackendUrl(backend.url);
-      status = await probe(backend, { signal });
     } catch {
-      status = { state: "error" };
+      return { state: "error", problem: "backend_url_denied" };
     }
-    if (!signal.aborted) await store.recordHostStatus(backend, status);
+    try {
+      return await probe(backend, { signal });
+    } catch {
+      const { code, reason } = backendDiagnostic("host_status_probe_failed");
+      report("check_failed", code, reason);
+      return { state: "error", problem: code };
+    }
+  }
+
+  async function runCheck(email) {
+    let backend;
+    try {
+      backend = await store.getHostCheck(email);
+    } catch {
+      report("check_failed", "host_assignment_read_failed", "The relay could not read the saved Mac assignment from PostgreSQL.");
+      return;
+    }
+    if (!backend || signal.aborted) return;
+
+    const status = await inspectBackend(backend);
+    if (signal.aborted) return;
+    try {
+      await store.recordHostStatus(backend, status);
+    } catch {
+      report("check_failed", "host_status_save_failed", "The relay could not save the Mac status in PostgreSQL.");
+    }
   }
 
   function startPending() {
@@ -32,9 +57,7 @@ export function createHostMonitor({ store, validateBackendUrl, log, probe = prob
       if (running.has(email)) continue;
 
       pending.delete(email);
-      const check = runCheck(email).catch(() => {
-        log({ event: "host_status", result: "check_failed" });
-      }).finally(() => {
+      const check = runCheck(email).finally(() => {
         running.delete(email);
         startPending();
       });
@@ -59,7 +82,7 @@ export function createHostMonitor({ store, validateBackendUrl, log, probe = prob
       }
       startPending();
     } catch {
-      log({ event: "host_status", result: "scan_failed" });
+      report("scan_failed", "host_assignments_list_failed", "The relay could not list Mac assignments in PostgreSQL.");
     } finally {
       scan = undefined;
     }

@@ -1,6 +1,6 @@
 # Nomad deployment
 
-The [publish workflow](../../.github/workflows/relay-container.yml) tests and publishes `ghcr.io/francisschmaltz/imessage-relay:latest` when relay files change on `main`. The Nomad job pulls it directly.
+The [publish workflow](../../.github/workflows/relay-container.yml) builds and publishes `ghcr.io/francisschmaltz/imessage-relay:latest` when relay files change on `main`. The Nomad job pulls it directly.
 
 GHCR creates a new package as private. After the first publish, set the package visibility to **Public** for anonymous pulls from Nomad. [GitHub package visibility docs](https://docs.github.com/en/packages/learn-github-packages/configuring-a-packages-access-control-and-visibility#configuring-visibility-of-packages-for-your-personal-account)
 
@@ -12,10 +12,10 @@ Set these items in a Nomad Variable at `nomad/jobs/imessage-relay` in the job's 
 
 | Item | Value |
 | --- | --- |
-| `DATABASE_URL` | PostgreSQL connection URL. Use `sslmode=no-verify` for the private database with a self-signed certificate. |
-| `STATE_ENCRYPTION_KEY` | Base64 encoding of 32 random bytes |
+| `DATABASE_URL` | PostgreSQL connection URL. Use the password PostgreSQL already expects. Percent-encode reserved characters in the password portion and put `?sslmode=no-verify` after the database name. |
+| `STATE_ENCRYPTION_KEY` | Reuse the original key for an initialized relay database. For a new database, run `openssl rand -base64 32` and paste the resulting string. |
 | `ADMIN_EMAILS` | Comma-separated Duo account emails for relay admins |
-| `DUO_OIDC_ISSUER` | Duo Generic OIDC issuer |
+| `DUO_OIDC_ISSUER` | Copy the HTTPS Issuer or Discovery URL from the Metadata tab of the Duo Generic OIDC application. Enter the client ID separately. |
 | `DUO_CLIENT_ID` | Duo client ID |
 | `DUO_CLIENT_SECRET` | Duo client secret |
 | `OPEN_WEBUI_CLIENT_ID` | Client ID configured in Open WebUI |
@@ -40,12 +40,21 @@ Set these items in a Nomad Variable at `nomad/jobs/imessage-relay` in the job's 
 }
 ```
 
-Set the Duo callback to `<relay origin>/oauth/duo/callback` and follow the [relay setup instructions](../README.md) for Open WebUI. Restrict access to Nomad Variables and keep their values out of the job file and Git.
+In `DATABASE_URL`, a password such as `a/b+c==` is written as `a%2Fb%2Bc%3D%3D` between the username and `@host`. PostgreSQL still receives the original password.
+
+In Duo, enable the authorization code grant, PKCE S256, and the `openid` and `email` scopes. Add `<relay origin>/oauth/duo/callback` to Sign-In Redirect URLs. Follow the [relay setup instructions](../README.md) for Open WebUI. Restrict access to Nomad Variables and keep their values out of the job file and Git.
 
 Enter each Mac's MCP URL and bearer token once on the relay's admin page. The relay connects to HTTP and self-signed HTTPS backends over the private network and logs a warning when it uses either. The token is write-only.
 
-Render the job before submitting it with your normal deployment process.
+## Deploy
+
+Wait for the image publish for your commit to succeed. Set the relay hostname in the job file, then render and submit the job.
 
 ```sh
 nomad job run -output relay/deploy/imessage-relay.nomad.hcl
+nomad job run relay/deploy/imessage-relay.nomad.hcl
 ```
+
+The Docker task pulls the configured image when an allocation starts. To roll out a new image with an otherwise identical job spec, set `image` to the published `ghcr.io/francisschmaltz/imessage-relay:sha-<full-commit-sha>` tag before submitting the job.
+
+Check the new allocation for a healthy `/healthz` check and a `startup` event with `result: ready` on stdout. If it fails to start, use that allocation’s relay stderr. Startup failures identify the exact step and include a reason and an upstream status or error code when available.
