@@ -35,7 +35,7 @@ Run on Node 24.16+ or use [the Nomad job and Variables JSON](deploy/README.md). 
 - The app writes normal JSON activity to stdout and warnings and failures to stderr. Error entries identify the failed operation, explain the cause, and include a safe HTTP, OAuth, or PostgreSQL code when available. Request diagnostics can include timing, status, and an opaque account ID. Logs exclude emails, request and response bodies, URLs, and credentials.
 - The admin **Logs** tab shows up to 100 recent requests, sign-ins, and relay errors. The relay keeps this activity in PostgreSQL across restarts. The tab looks up the user’s account email when an event is linked to an account. Entries show timestamps, results, HTTP status, duration, and transport warnings. They exclude backend URLs, credentials, and message content.
 - Keep the same PostgreSQL database and encryption key across updates and reschedules. Back up the database and keep the key in your secret store so the backup can be restored.
-- Attachment delivery is deferred. A later relay endpoint can store files smaller than 50 MB under expiring UUIDs. The download must check the requesting user’s ownership and authorization separately from the UUID.
+- The authenticated `POST /mcp/attachment` endpoint accepts an `attachment_id` and a `variant` of `original` or `preview`. The relay streams files under 50 MB from the signed-in user’s assigned Mac and records only the outcome in Logs.
 
 Run `npm test` from this directory on your Mac before pushing. Set `TEST_DATABASE_URL` to a disposable PostgreSQL database to include the database and cross-allocation tests. The tests use synthetic users and backends.
 

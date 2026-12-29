@@ -6,7 +6,7 @@ import { createServer as createHttpsServer } from "node:https";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { backendConnectionProblem, backendDiagnostic, proxyMcp } from "../src/proxy.js";
+import { ATTACHMENT_PATH, backendConnectionProblem, backendDiagnostic, proxyAttachment, proxyMcp } from "../src/proxy.js";
 
 const BACKEND_TOKEN = "synthetic-admin-backend-token-12345";
 const JSON_HEADERS = { "content-type": "application/json" };
@@ -25,13 +25,13 @@ async function serve(t, handler, tls) {
   return `${tls ? "https" : "http"}://127.0.0.1:${server.address().port}/mcp`;
 }
 
-async function startProxy(t, handler, tls) {
+async function startProxy(t, handler, tls, forward = proxyMcp) {
   const backendUrl = await serve(t, handler, tls);
   const codes = [];
   const warnings = [];
   const diagnostics = [];
   const relayUrl = await serve(t, async (req, res) => {
-    codes.push(await proxyMcp(req, res, { url: backendUrl, token: BACKEND_TOKEN },
+    codes.push(await forward(req, res, { url: backendUrl, token: BACKEND_TOKEN },
       warning => warnings.push(warning), diagnostic => diagnostics.push(diagnostic)));
   });
   return { codes, warnings, diagnostics, relayUrl, backendUrl };
@@ -40,6 +40,81 @@ async function startProxy(t, handler, tls) {
 function post(url, body = MESSAGE, headers = JSON_HEADERS) {
   return fetch(url, { method: "POST", body, headers });
 }
+
+const selection = JSON.stringify({ attachment_id: 21, variant: "original" });
+const downloadHeaders = {
+  "content-type": "application/pdf",
+  "content-disposition": "attachment; filename*=UTF-8''synthetic.pdf",
+};
+
+test("streams a file larger than the MCP response cap and forwards only attachment headers", { timeout: 8_000 }, async t => {
+  const first = Buffer.from("synthetic first chunk");
+  const remainder = Buffer.alloc(4 * 1024 * 1024, 63);
+  let writeRemainder;
+  const waitForFirstChunk = new Promise(resolve => { writeRemainder = resolve; });
+  let forwarded;
+  const { relayUrl, codes } = await startProxy(t, async (req, res) => {
+    const chunks = [];
+    for await (const chunk of req) chunks.push(chunk);
+    forwarded = [req.url, req.headers.authorization, req.headers.cookie, Buffer.concat(chunks).toString()];
+    res.writeHead(200, {
+      ...downloadHeaders,
+      "content-length": String(first.length + remainder.length),
+      "set-cookie": "synthetic-internal-cookie=hidden",
+    });
+    res.write(first);
+    await waitForFirstChunk;
+    res.end(remainder);
+  }, undefined, proxyAttachment);
+  const response = await post(relayUrl, selection, { ...JSON_HEADERS, cookie: "synthetic-caller-cookie=hidden" });
+  const reader = response.body.getReader();
+  try {
+    assert.equal(response.status, 200);
+    assert.equal(response.headers.get("content-type"), downloadHeaders["content-type"]);
+    assert.equal(response.headers.get("content-disposition"), downloadHeaders["content-disposition"]);
+    assert.equal(response.headers.get("cache-control"), "no-store");
+    assert.equal(response.headers.get("set-cookie"), null);
+    assert.deepEqual(forwarded, [ATTACHMENT_PATH, `Bearer ${BACKEND_TOKEN}`, undefined, selection]);
+    const { value, done } = await reader.read();
+    assert.equal(done, false);
+    assert.deepEqual(Buffer.from(value), first);
+  } finally {
+    writeRemainder();
+  }
+  let length = 0;
+  while (true) {
+    const { value, done } = await reader.read();
+    if (done) break;
+    length += value.length;
+  }
+  assert.equal(length, remainder.length);
+  assert.deepEqual(codes, ["ok"]);
+});
+
+test("attachment stream enforces the file limit and only returns approved upstream error fields", async t => {
+  let status = 200;
+  const { relayUrl, diagnostics } = await startProxy(t, async (req, res) => {
+    for await (const _chunk of req) { /* finish reading the selection */ }
+    if (status === 200) {
+      res.writeHead(200, { ...downloadHeaders, "content-length": "50000000" });
+      res.flushHeaders();
+      return;
+    }
+    res.writeHead(status, JSON_HEADERS);
+    res.end(JSON.stringify({ error: "attachment_not_downloaded", path: "private-synthetic-path" }));
+  }, undefined, proxyAttachment);
+  const oversized = await post(relayUrl, selection);
+  assert.equal(oversized.status, 413);
+  assert.deepEqual(await oversized.json(), { error: "attachment_too_large" });
+  status = 404;
+  const missing = await post(relayUrl, selection);
+  assert.equal(missing.status, 404);
+  assert.deepEqual(await missing.json(), { error: "attachment_not_downloaded" });
+  assert.doesNotMatch(JSON.stringify(diagnostics), /private-synthetic-path/);
+  const invalid = await post(relayUrl, '{"attachment_id":-1,"variant":"original"}');
+  assert.equal(invalid.status, 400);
+  assert.deepEqual(await invalid.json(), { error: "invalid_attachment_request" });
+});
 
 test("forwards the MCP envelope unmodified and replaces the caller credentials", async (t) => {
   const responseBody = '{ "jsonrpc":"2.0", "id":1, "result":{"tools":[]} }';

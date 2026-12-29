@@ -51,7 +51,7 @@ The token file must be owned by the service account with permissions `0600`. Sav
 </plist>
 ```
 
-`--privacy full` gives an authenticated client access to message text and attachment metadata. Use it only with clients you trust with the archive. HTTP defaults to `redacted` if you remove the `--privacy full` arguments.
+`--privacy full` gives an authenticated client access to message text, attachment metadata, and requested attachment files from the live archive. Use it only with clients you trust with the archive. HTTP defaults to `redacted` if you remove the `--privacy full` arguments.
 
 Grant Full Disk Access in System Settings to the launcher the agent actually runs. With the example plist, that is the Node executable in `ProgramArguments`. Load the agent from the signed-in account.
 
@@ -72,9 +72,9 @@ url = "https://mini.example/mcp"
 bearer_token_env_var = "IMESSAGE_MCP_BEARER"
 ```
 
-## TODO for expiring image links
+## Attachment downloads
 
-Add an opt-in share service on the private HTTP endpoint. Reuse the safe image renderer to store a metadata-stripped preview temporarily and return a UUID-based URL in the MCP reply. Give previews a configurable lifetime, reject expired URLs, and delete the stored preview on expiry. Check whether the intended client can open the protected URL and display the image.
+The relay uses the same Mac address and bearer token to request files from the private attachment endpoint. The Mac reads files that Messages has already downloaded and can return originals under 50 MB and JPEG previews. Send an authenticated `POST /mcp/attachment` with a JSON body containing the `attachment_id` from a Messages result and a `variant` of `original` or `preview`.
 
 ## Stop or uninstall
 

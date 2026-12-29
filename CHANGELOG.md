@@ -6,6 +6,7 @@ this file follows [keep a changelog](https://keepachangelog.com/en/1.1.0/), and 
 
 ### added
 
+- Serve attachment originals under 50 MB and JPEG previews through authenticated private HTTP in full privacy mode. The iMessage relay streams them from the assigned Mac.
 - `server_status` reports keyword index memory usage and limits, and semantic index size, in MB alongside byte counts.
 - Page through live incoming unread messages, including attachment-only messages, without changing their read state.
 - Search on Apple Silicon with ordinary questions in full privacy mode. Combine exact phrases and local semantic matches, use contact names and nicknames, and return verified messages, nearby thread context, and attachment IDs. A relevant message can come from another participant in the named person's conversation.

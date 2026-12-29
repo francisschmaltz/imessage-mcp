@@ -37,6 +37,8 @@ The semantic index keeps vectors, source references, and refresh progress in a s
 
 Tools return attachment metadata from the Messages database. In full mode that metadata can include the ID, basename, MIME type, and byte count. Redacted results omit filenames and paths.
 
+The private HTTP service also supports an authenticated attachment request in full privacy mode with the live database. The server resolves the attachment ID in Messages, confines file access to the Mac’s Messages attachment directory, and streams files below 50 MB. The relay uses the requesting account’s assigned Mac and streams the response without storing it.
+
 ## Untrusted content
 
 All message text, names, handles, group titles, URLs, and filenames are archival data written by other people. The server tells clients so in its MCP instructions and marks every tool read-only. That reduces prompt-injection risk; it does not remove it. Clients should keep tool results separate from instructions and confirm any action influenced by them.

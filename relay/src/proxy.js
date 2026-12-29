@@ -1,11 +1,24 @@
 import { request as requestHttp } from "node:http";
 import { request as requestHttps } from "node:https";
+import { pipeline } from "node:stream/promises";
 
+export const ATTACHMENT_PATH = "/mcp/attachment";
 const MAX_REQUEST_BYTES = 256 * 1024;
 const MAX_RESPONSE_BYTES = 4 * 1024 * 1024;
+const MAX_ATTACHMENT_REQUEST_BYTES = 1_024;
+const ATTACHMENT_LIMIT_BYTES = 50_000_000;
 const BODY_TIMEOUT_MS = 5_000;
 const BACKEND_TIMEOUT_MS = 95_000;
 const MCP_HEADERS = ["accept", "mcp-protocol-version", "mcp-method", "mcp-name"];
+const attachmentErrors = new Map([
+  ["invalid_attachment_request", [400, "The attachment request must identify one attachment and request its original or preview."]],
+  ["full_privacy_required", [403, "The assigned Mac requires full privacy mode to return attachment files."]],
+  ["attachment_source_not_live", [403, "The assigned Mac is serving a database copy. Attachment files require the live Messages archive."]],
+  ["attachment_not_found", [404, "The Mac has no matching attachment in its Messages archive."]],
+  ["attachment_not_downloaded", [404, "The Mac does not have the attachment file locally. Download it in Messages and retry."]],
+  ["attachment_too_large", [413, "The attachment must be smaller than 50 MB."]],
+  ["attachment_preview_unavailable", [415, "The Mac could not create a preview of this attachment."]],
+]);
 
 const REQUEST_ERRORS = {
   method_not_allowed: 405,
@@ -137,7 +150,7 @@ function mcpProblem(body) {
   return undefined;
 }
 
-function readRequest(req) {
+function readRequest(req, maxBytes = MAX_REQUEST_BYTES) {
   return new Promise((resolve) => {
     if (req.destroyed) {
       resolve({ error: "client_disconnected" });
@@ -161,7 +174,7 @@ function readRequest(req) {
 
     function onData(chunk) {
       size += chunk.length;
-      if (size > MAX_REQUEST_BYTES) finish({ error: "request_too_large" });
+      if (size > maxBytes) finish({ error: "request_too_large" });
       else chunks.push(chunk);
     }
 
@@ -212,9 +225,9 @@ export function requestBackend(url, headers, body, signal, warn = () => {}) {
   });
 }
 
-async function readResponse(response) {
+async function readResponse(response, maxBytes = MAX_RESPONSE_BYTES) {
   const acceptsEmpty = response.statusCode === 202 || response.statusCode === 204;
-  if (Number(response.headers["content-length"]) > MAX_RESPONSE_BYTES) {
+  if (Number(response.headers["content-length"]) > maxBytes) {
     response.destroy();
     return { error: "upstream_response_too_large", problem: "backend_response_too_large" };
   }
@@ -228,7 +241,7 @@ async function readResponse(response) {
   let size = 0;
   for await (const chunk of response) {
     size += chunk.length;
-    if (size > MAX_RESPONSE_BYTES) return { error: "upstream_response_too_large", problem: "backend_response_too_large" };
+    if (size > maxBytes) return { error: "upstream_response_too_large", problem: "backend_response_too_large" };
     if (size > 0 && !json) return { error: "upstream_invalid_response", problem: "backend_response_content_type" };
     chunks.push(chunk);
   }
@@ -241,7 +254,141 @@ async function readResponse(response) {
   } catch {
     return { error: "upstream_invalid_response", problem: "backend_response_invalid_json" };
   }
-  return { body, problem: mcpProblem(decoded) };
+  return { body, decoded, problem: mcpProblem(decoded) };
+}
+
+function attachmentSelection(body) {
+  try {
+    const { attachment_id, variant } = JSON.parse(body.toString("utf8"));
+    if (Number.isSafeInteger(attachment_id) && attachment_id > 0 && (variant === "original" || variant === "preview")) {
+      return { attachment_id, variant };
+    }
+  } catch {
+    return undefined;
+  }
+}
+
+async function attachmentBackendError(upstream, res, diagnose) {
+  const status = upstream.statusCode;
+  if ([400, 403, 404, 413, 415].includes(status) && isJson(upstream.headers["content-type"])) {
+    const reply = await readResponse(upstream, MAX_ATTACHMENT_REQUEST_BYTES);
+    const code = reply.decoded?.error;
+    const failure = attachmentErrors.get(code);
+    if (failure?.[0] === status) {
+      diagnose({ code, reason: failure[1], upstreamStatus: status });
+      errorResponse(res, status, code);
+      return "upstream_error";
+    }
+  }
+  upstream.destroy();
+  const problem = backendHttpProblem(status);
+  diagnose(backendDiagnostic(problem, status));
+  return errorResponse(res, 502, problem === "backend_auth_rejected" ? "upstream_auth_failed" : "upstream_error");
+}
+
+export async function proxyAttachment(req, res, backend, warn = () => {}, diagnose = () => {}) {
+  const reject = (code, diagnostic = backendDiagnostic(code)) => {
+    diagnose(diagnostic);
+    return rejectRequest(req, res, code);
+  };
+  const oversizedRequest = { code: "request_too_large", reason: "The attachment request exceeded 1 KiB." };
+  if (req.method !== "POST") return reject("method_not_allowed");
+  const encoding = req.headers["content-encoding"]?.toLowerCase();
+  if (encoding && encoding !== "identity") {
+    return reject("unsupported_media_type", backendDiagnostic("request_content_encoding_unsupported"));
+  }
+  if (!isJson(req.headers["content-type"])) {
+    return reject("unsupported_media_type", backendDiagnostic("request_content_type_unsupported"));
+  }
+  if (Number(req.headers["content-length"] ?? 0) > MAX_ATTACHMENT_REQUEST_BYTES) {
+    return reject("request_too_large", oversizedRequest);
+  }
+  const request = await readRequest(req, MAX_ATTACHMENT_REQUEST_BYTES);
+  if (request.error === "client_disconnected" || res.destroyed) {
+    diagnose(backendDiagnostic("client_disconnected"));
+    return "client_disconnected";
+  }
+  if (request.error) return reject(request.error, request.error === "request_too_large" ? oversizedRequest : undefined);
+  const selection = attachmentSelection(request.body);
+  if (!selection) {
+    diagnose({ code: "invalid_attachment_request", reason: attachmentErrors.get("invalid_attachment_request")[1] });
+    return errorResponse(res, 400, "invalid_attachment_request");
+  }
+
+  const disconnected = new AbortController();
+  const onClose = () => {
+    if (!res.writableFinished) disconnected.abort();
+  };
+  res.once("close", onClose);
+  const deadline = AbortSignal.timeout(BACKEND_TIMEOUT_MS);
+  const signal = AbortSignal.any([deadline, disconnected.signal]);
+  let status;
+  try {
+    const body = Buffer.from(JSON.stringify(selection));
+    const upstream = await requestBackend(new URL(ATTACHMENT_PATH, backend.url), {
+      authorization: `Bearer ${backend.token}`,
+      "content-type": "application/json",
+      "accept-encoding": "identity",
+      "content-length": String(body.length),
+    }, body, signal, warn);
+    status = upstream.statusCode;
+    if (status !== 200) return await attachmentBackendError(upstream, res, diagnose);
+
+    const declaredLength = upstream.headers["content-length"];
+    const length = Number(declaredLength);
+    if (length >= ATTACHMENT_LIMIT_BYTES) {
+      upstream.destroy();
+      const [status, reason] = attachmentErrors.get("attachment_too_large");
+      diagnose({ code: "attachment_too_large", reason, upstreamStatus: upstream.statusCode });
+      return errorResponse(res, status, "attachment_too_large");
+    }
+    const contentType = upstream.headers["content-type"];
+    const disposition = upstream.headers["content-disposition"];
+    if (!/^\d{1,8}$/.test(declaredLength ?? "") || !/^[\w.+-]+\/[\w.+-]+$/.test(contentType ?? "") ||
+        (upstream.headers["content-encoding"] ?? "identity").toLowerCase() !== "identity" ||
+        (selection.variant === "preview" && contentType !== "image/jpeg") ||
+        !/^attachment(?:;|$)/i.test(disposition ?? "") || disposition.length > 1_024) {
+      upstream.destroy();
+      diagnose({ code: "attachment_response_invalid", upstreamStatus: status,
+        reason: "The Mac attachment response did not provide a safe content type, length and download filename." });
+      return errorResponse(res, 502, "upstream_invalid_response");
+    }
+
+    res.writeHead(200, {
+      "cache-control": "no-store",
+      "x-content-type-options": "nosniff",
+      "content-type": contentType,
+      "content-disposition": disposition,
+      "content-length": declaredLength,
+    });
+    await pipeline(upstream, async function* (source) {
+      let received = 0;
+      for await (const chunk of source) {
+        received += chunk.length;
+        if (received > length) throw new Error("Unexpected attachment size");
+        yield chunk;
+      }
+      if (received !== length) throw new Error("Incomplete attachment");
+    }, res, { signal });
+    return "ok";
+  } catch (error) {
+    if (deadline.aborted) {
+      diagnose(backendDiagnostic("backend_response_timeout", status));
+      if (res.headersSent) res.destroy();
+      else errorResponse(res, 504, "upstream_timeout");
+      return "upstream_timeout";
+    }
+    if (disconnected.signal.aborted && error?.code === "ABORT_ERR") {
+      diagnose(backendDiagnostic("client_disconnected", status));
+      return "client_disconnected";
+    }
+    diagnose(backendDiagnostic(backendConnectionProblem(error), status));
+    if (res.headersSent) res.destroy();
+    else errorResponse(res, 502, "upstream_unavailable");
+    return "upstream_unavailable";
+  } finally {
+    res.off("close", onClose);
+  }
 }
 
 /**

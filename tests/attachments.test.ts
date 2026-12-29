@@ -7,7 +7,7 @@ import path from "node:path";
 import { promisify } from "node:util";
 import { deflateSync } from "node:zlib";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { ATTACHMENT_LIMITS, readAttachmentContent, stripJpegMetadata, sweepAttachmentTemp } from "../src/attachments.js";
+import { ATTACHMENT_LIMITS, openAttachmentDownload, readAttachmentContent, stripJpegMetadata, sweepAttachmentTemp } from "../src/attachments.js";
 
 vi.mock("node:os", { spy: true });
 
@@ -189,6 +189,19 @@ function record(overrides: Partial<{ filename: string | null; mime_type: string 
 }
 
 // ---- tests ------------------------------------------------------------
+
+describe("private attachment downloads", () => {
+  it.skipIf(!sipsAvailable)("builds a JPEG preview from a confined image and clears temporary copies", async () => {
+    const filename = path.join(attachmentsRoot, "photo.png");
+    await writeFile(filename, makeSmallPng());
+    const result = await openAttachmentDownload(record({ filename, mime_type: "image/png" }), "preview", { home, tempRoot });
+    expect(result).toMatchObject({ kind: "download", mimeType: "image/jpeg", filename: "photo.jpg" });
+    if (result.kind !== "download" || !Buffer.isBuffer(result.body)) throw new Error("expected a JPEG preview");
+    expect(result.body.subarray(0, 2)).toEqual(Buffer.from([0xff, 0xd8]));
+    expect(result.body.length).toBe(result.length);
+    expect(await readdir(tempRoot)).toEqual([]);
+  });
+});
 
 describe("readAttachmentContent: images", () => {
   it.skipIf(!sipsAvailable)("converts a small PNG to a stripped JPEG without upscaling it", async () => {

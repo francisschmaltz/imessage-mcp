@@ -11,6 +11,8 @@ import { errorResult } from "./result.js";
 import { LocalToolRuntime } from "./runtime.js";
 import { SERVER_ICONS } from "./icon.js";
 import { workflowSkills } from "./workflow-skills.js";
+import { findAttachment } from "./repositories/messages.js";
+import type { AttachmentRecord } from "./attachments.js";
 
 const packageJson = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")) as { version: string };
 
@@ -427,6 +429,23 @@ export class ToolRuntime {
     return this.local;
   }
 
+  private readonly enqueue = <T>(operation: () => T | Promise<T>): Promise<T> => {
+    const run = this.queue.then(operation);
+    this.queue = run.catch(() => undefined);
+    return run;
+  };
+
+  attachmentRecord(attachmentId: number): Promise<AttachmentRecord | null> {
+    return this.enqueue(() => {
+      const request = this.open().database.request();
+      try {
+        return findAttachment(request, attachmentId);
+      } finally {
+        request.close();
+      }
+    });
+  }
+
   async call(tool: string, params: Record<string, unknown>): Promise<CallToolResult> {
     const started = Date.now();
     let result: CallToolResult | undefined;
@@ -447,14 +466,9 @@ export class ToolRuntime {
       // Prepare its index outside the shared query queue so cheap metadata
       // requests can proceed. Cursor reads and all result work stay queued.
       if (searchState === "cold" && params.cursor === undefined) result = await local.prepareColdSearch(params);
-      const enqueue = <T>(operation: () => T | Promise<T>): Promise<T> => {
-        const run = this.queue.then(operation);
-        this.queue = run.catch(() => undefined);
-        return run;
-      };
       result ??= tool === "search_messages_semantic"
-        ? await local.call(tool, params, enqueue)
-        : await enqueue(() => local.call(tool, params));
+        ? await local.call(tool, params, this.enqueue)
+        : await this.enqueue(() => local.call(tool, params));
     } catch (error) {
       const privacy = this.config.privacy_ceiling;
       result = errorResult(tool, error, privacy, this.local?.maskingKey ?? this.fallbackMaskingKey);

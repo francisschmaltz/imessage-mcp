@@ -13,6 +13,7 @@ import { ImessageMcpError } from "../errors.js";
 import { decodeCursor, encodeCursor, positiveId } from "../references.js";
 import { validateSender } from "../sender.js";
 import { columnSql, failedSendSql, hasColumn, retractedAtSql, serviceFamilyCase, serviceFamilyPredicate, serviceSql } from "../schema-sql.js";
+import type { AttachmentRecord } from "../attachments.js";
 import type { DateBounds } from "../time.js";
 import {
   appleTimestampBoundary,
@@ -499,6 +500,26 @@ function rowPredicate(request: DatabaseRequest, eventFilters: TimelineEventType[
       AND NOT (COALESCE(${item}, 0) = 2 OR ${groupTitle} IS NOT NULL))`);
   }
   return `(${options.join(" OR ") || "0"})`;
+}
+
+export function findAttachment(request: DatabaseRequest, attachmentId: number): AttachmentRecord | null {
+  if (request.capabilities.attachments !== "available") return null;
+  const columns = ["filename", "transfer_name", "mime_type", "uti"].map((name) => {
+    const value = columnSql(request, "attachment", "a", name);
+    return `CASE WHEN TYPEOF(${value}) = 'text' AND LENGTH(CAST(${value} AS BLOB)) <= 4096 THEN ${value} END AS ${name}`;
+  });
+  columns.push(`${columnSql(request, "attachment", "a", "total_bytes")} AS total_bytes`);
+  // An orphaned row or an attachment referenced only by an unsent message is not a visible attachment.
+  return (request.db.prepare(`
+    SELECT ${columns.join(", ")}
+    FROM attachment a
+    WHERE a.ROWID = ? AND EXISTS (
+      SELECT 1 FROM message_attachment_join maj
+      JOIN message m ON m.ROWID = maj.message_id
+      WHERE maj.attachment_id = a.ROWID AND ${rowPredicate(request, ["message"])}
+      AND EXISTS (SELECT 1 FROM chat_message_join cmj JOIN chat c ON c.ROWID = cmj.chat_id WHERE cmj.message_id = m.ROWID)
+    )
+  `).get(attachmentId) as AttachmentRecord | undefined) ?? null;
 }
 
 function validateMessageRows(rows: MessageRow[]): MessageRow[] {

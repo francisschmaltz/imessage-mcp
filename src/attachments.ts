@@ -9,11 +9,14 @@
 
 import { execFile } from "node:child_process";
 import { randomBytes } from "node:crypto";
+import { constants, createWriteStream } from "node:fs";
 import {
-  chmod, lstat, mkdir, mkdtemp, open, readdir, readFile, realpath, rm, stat,
+  chmod, lstat, mkdir, mkdtemp, open, readdir, readFile, realpath, rm, stat, type FileHandle,
 } from "node:fs/promises";
 import { homedir } from "node:os";
 import path from "node:path";
+import type { Readable } from "node:stream";
+import { pipeline } from "node:stream/promises";
 import { cacheDirectory } from "./cache.js";
 
 export const ATTACHMENT_LIMITS = {
@@ -28,6 +31,10 @@ export const ATTACHMENT_LIMITS = {
 
 const TEMP_PREFIX = "att-";
 const TEMP_SWEEP_MAX_AGE_MS = 60 * 60 * 1000; // one hour
+export const ATTACHMENT_DOWNLOAD_LIMIT = 50_000_000;
+const ATTACHMENT_PREVIEW_LIMIT = 4 * 1024 * 1024;
+// Darwin's O_NOFOLLOW_ANY from sys/fcntl.h also rejects symlinks in parent directories.
+const NO_FOLLOW = process.platform === "darwin" ? 0x20000000 : constants.O_NOFOLLOW;
 
 export type AttachmentContent =
   | { kind: "image"; mimeType: "image/jpeg"; data: Buffer; width: number; height: number }
@@ -39,6 +46,7 @@ export type AttachmentContent =
 
 export interface AttachmentRecord {
   filename: string | null;
+  transfer_name?: string | null;
   mime_type: string | null;
   uti: string | null;
   total_bytes: number | null;
@@ -62,9 +70,34 @@ const IMAGE_UTIS = new Set([
   "public.jpeg",
   "public.png",
   "public.tiff",
+  "public.avif",
   "com.compuserve.gif",
+  "com.canon.cr2-raw-image",
+  "com.canon.cr3-raw-image",
   "public.webp",
 ]);
+
+const DOWNLOAD_MIME_BY_EXTENSION = new Map([
+  [".avif", "image/avif"], [".cr2", "image/x-canon-cr2"], [".cr3", "image/x-canon-cr3"],
+  [".dng", "image/x-adobe-dng"], [".gif", "image/gif"], [".heic", "image/heic"],
+  [".heif", "image/heif"], [".jpeg", "image/jpeg"], [".jpg", "image/jpeg"],
+  [".png", "image/png"], [".tif", "image/tiff"], [".tiff", "image/tiff"], [".webp", "image/webp"],
+  [".m4v", "video/mp4"], [".mov", "video/quicktime"], [".mp4", "video/mp4"], [".webm", "video/webm"],
+  [".m4a", "audio/mp4"], [".mp3", "audio/mpeg"], [".wav", "audio/wav"],
+  [".pdf", "application/pdf"], [".pkpass", "application/vnd.apple.pkpass"],
+  [".pkpasses", "application/vnd.apple.pkpasses"],
+]);
+const DOWNLOAD_MIME_TYPES = new Set(DOWNLOAD_MIME_BY_EXTENSION.values());
+
+type AttachmentMetadata = Extract<AttachmentContent, { kind: "metadata" }>;
+
+export type AttachmentDownload = AttachmentMetadata | {
+  kind: "download";
+  body: Buffer | Readable;
+  length: number;
+  filename: string;
+  mimeType: string;
+};
 
 // text/* subtypes that are really structured metadata, not prose to read back.
 const TEXT_METADATA_MIME = new Set(["text/vcard", "text/x-vlocation"]);
@@ -74,7 +107,7 @@ const TEXT_METADATA_MIME = new Set(["text/vcard", "text/x-vlocation"]);
 // hierarchical SOF variants are out of scope, matching what we ever produce.
 const SOF_MARKERS = new Set([0xffc0, 0xffc1, 0xffc2]);
 
-function metadata(reason: Extract<AttachmentContent, { kind: "metadata" }>["reason"]): AttachmentContent {
+function metadata(reason: AttachmentMetadata["reason"]): AttachmentMetadata {
   return { kind: "metadata", reason };
 }
 
@@ -315,9 +348,32 @@ export async function readAttachmentContent(
   record: AttachmentRecord,
   options: ReadAttachmentOptions = {},
 ): Promise<AttachmentContent> {
+  const resolved = await resolveAttachmentPath(record, options);
+  if (resolved.kind === "metadata") return resolved;
+  let fileStat;
+  try {
+    fileStat = await stat(resolved.file);
+  } catch {
+    return metadata("not_downloaded");
+  }
+  if (!fileStat.isFile()) return metadata("unreadable");
+  if (fileStat.size > ATTACHMENT_LIMITS.maxFileBytes) return metadata("too_large");
+
+  if (isImage(record.mime_type, record.uti)) {
+    return readImage(resolved.file, options.sips ?? "/usr/bin/sips", options);
+  }
+  if (isReadableText(record.mime_type)) {
+    return readText(resolved.file, fileStat.size);
+  }
+  return metadata("unsupported_type");
+}
+
+async function resolveAttachmentPath(
+  record: AttachmentRecord,
+  options: ReadAttachmentOptions,
+): Promise<AttachmentMetadata | { kind: "file"; file: string }> {
   const home = options.home ?? homedir();
   const attachmentsRoot = options.attachmentsRoot ?? path.join(home, "Library/Messages/Attachments");
-  const sips = options.sips ?? "/usr/bin/sips";
 
   if (!record.filename) return metadata("not_downloaded");
   const resolvedPath = expandHome(record.filename, home);
@@ -348,23 +404,79 @@ export async function readAttachmentContent(
   if (relative === ".." || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative)) {
     return metadata("outside_attachments");
   }
+  return { kind: "file", file: realFile };
+}
 
-  let fileStat;
+export async function openAttachmentDownload(
+  record: AttachmentRecord,
+  variant: "original" | "preview",
+  options: ReadAttachmentOptions = {},
+): Promise<AttachmentDownload> {
+  const resolved = await resolveAttachmentPath(record, options);
+  if (resolved.kind === "metadata") return resolved;
+  let handle: FileHandle;
   try {
-    fileStat = await stat(realFile);
+    handle = await open(resolved.file, constants.O_RDONLY | constants.O_NONBLOCK | NO_FOLLOW);
   } catch {
     return metadata("not_downloaded");
   }
-  if (!fileStat.isFile()) return metadata("unreadable");
-  if (fileStat.size > ATTACHMENT_LIMITS.maxFileBytes) return metadata("too_large");
+  let streaming = false;
+  try {
+    const info = await handle.stat();
+    if (!info.isFile()) return metadata("unreadable");
+    if (info.size >= ATTACHMENT_DOWNLOAD_LIMIT) return metadata("too_large");
+    const shown = record.transfer_name || record.filename || resolved.file;
+    const name = path.posix.basename(shown.replaceAll("\\", "/")).replace(/\p{Cc}/gu, "").trim();
+    const fallback = path.basename(resolved.file).replace(/\p{Cc}/gu, "").trim();
+    const filename = Buffer.from(name || fallback || "attachment").subarray(0, 300).toString("utf8");
+    const mimeType = downloadMime(record, filename, resolved.file);
+    if (variant === "preview") {
+      if (!isImage(mimeType, record.uti) || !info.size) return metadata("unsupported_type");
+      return await previewDownload(handle, info.size, filename, options);
+    }
+    const body = info.size ? handle.createReadStream({ start: 0, end: info.size - 1, autoClose: true }) : Buffer.alloc(0);
+    streaming = info.size !== 0;
+    return { kind: "download", body, length: info.size, filename, mimeType };
+  } catch {
+    return metadata("unreadable");
+  } finally {
+    if (!streaming) await handle.close();
+  }
+}
 
-  if (isImage(record.mime_type, record.uti)) {
-    return readImage(realFile, sips, options);
+function downloadMime(record: AttachmentRecord, filename: string, resolved: string): string {
+  const mime = record.mime_type?.toLowerCase().trim();
+  if (mime && DOWNLOAD_MIME_TYPES.has(mime)) return mime;
+  return DOWNLOAD_MIME_BY_EXTENSION.get(path.extname(filename).toLowerCase())
+    ?? DOWNLOAD_MIME_BY_EXTENSION.get(path.extname(resolved).toLowerCase())
+    ?? "application/octet-stream";
+}
+
+async function previewDownload(
+  handle: FileHandle,
+  size: number,
+  filename: string,
+  options: ReadAttachmentOptions,
+): Promise<AttachmentDownload> {
+  const tempRoot = options.tempRoot ?? path.join(cacheDirectory(), "tmp");
+  await ensureSecureTempRoot(tempRoot);
+  const directory = await mkdtemp(path.join(tempRoot, TEMP_PREFIX));
+  try {
+    // Stage bytes from the confined open file so sips cannot reopen an archive path that changed after validation.
+    const extension = path.extname(filename).match(/^\.[a-z0-9]{1,12}$/iu)?.[0] ?? "";
+    const source = path.join(directory, `source${extension}`);
+    await pipeline(handle.createReadStream({ start: 0, end: size - 1, autoClose: false }),
+      createWriteStream(source, { flags: "wx", mode: 0o600 }));
+    if ((await stat(source)).size !== size) return metadata("unreadable");
+    const result = await readImage(source, options.sips ?? "/usr/bin/sips", options);
+    if (result.kind !== "image" || result.data.length > ATTACHMENT_PREVIEW_LIMIT) return metadata("conversion_failed");
+    return {
+      kind: "download", body: result.data, length: result.data.length,
+      filename: `${path.parse(filename).name || "attachment"}.jpg`, mimeType: result.mimeType,
+    };
+  } finally {
+    await rm(directory, { recursive: true, force: true });
   }
-  if (isReadableText(record.mime_type)) {
-    return readText(realFile, fileStat.size);
-  }
-  return metadata("unsupported_type");
 }
 
 // Drops up to 3 trailing bytes that form a UTF-8 sequence cut in half, so a

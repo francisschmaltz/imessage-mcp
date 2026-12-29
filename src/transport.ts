@@ -1,6 +1,8 @@
 import { timingSafeEqual } from "node:crypto";
 import { createServer as createHttpServer, type IncomingMessage, type ServerResponse } from "node:http";
 import type { Socket } from "node:net";
+import { userInfo } from "node:os";
+import { pipeline } from "node:stream/promises";
 import {
   createMcpHandler,
   validateHostHeader,
@@ -10,6 +12,7 @@ import {
 import { createMcpServer, type ToolRuntime } from "./server.js";
 import { ImessageMcpError } from "./errors.js";
 import { loadApiToken as readApiToken } from "./secrets.js";
+import { openAttachmentDownload } from "./attachments.js";
 
 const MAX_BODY_BYTES = 256 * 1024;
 const MAX_RESPONSE_BYTES = 4 * 1024 * 1024;
@@ -21,6 +24,7 @@ const MAX_PENDING_HTTP_HEADERS = 8;
 const MAX_TOKEN_BYTES = 4096;
 const HEADER_READ_TIMEOUT_MS = 2_000;
 const BODY_READ_TIMEOUT_MS = 5_000;
+const ATTACHMENT_RESPONSE_TIMEOUT_MS = 95_000;
 
 function csv(value: string | undefined, fallback: string[]): string[] {
   if (!value) return fallback;
@@ -194,6 +198,71 @@ async function writeResponse(res: ServerResponse, response: Response): Promise<v
   res.end(body);
 }
 
+function encodedFilename(filename: string): string {
+  return encodeURIComponent(filename).replace(/['()*]/gu, (char) => `%${char.charCodeAt(0).toString(16).toUpperCase()}`);
+}
+
+async function sendAttachment(req: IncomingMessage, res: ServerResponse, runtime: ToolRuntime): Promise<void> {
+  if (runtime.config.privacy_ceiling !== "full") {
+    rejectAndClose(req, res, 403, { error: "full_privacy_required" });
+    return;
+  }
+  if (runtime.config.source_mode !== "live") {
+    rejectAndClose(req, res, 403, { error: "attachment_source_not_live" });
+    return;
+  }
+  let body: unknown;
+  try {
+    body = await readJsonBody(req);
+  } catch (error) {
+    const status = error instanceof ImessageMcpError && error.reason === "QUERY_BUDGET_EXCEEDED" ? 413 : 400;
+    if (!res.destroyed) rejectAndClose(req, res, status, { error: "invalid_attachment_request" });
+    return;
+  }
+  const { attachment_id, variant } = (body ?? {}) as Record<string, unknown>;
+  if (typeof attachment_id !== "number" || !Number.isSafeInteger(attachment_id) || attachment_id <= 0 ||
+    (variant !== "preview" && variant !== "original")) {
+    json(res, 400, { error: "invalid_attachment_request" });
+    return;
+  }
+  const record = await runtime.attachmentRecord(attachment_id);
+  if (!record) {
+    json(res, 404, { error: "attachment_not_found" });
+    return;
+  }
+  const download = await openAttachmentDownload(record, variant, { home: userInfo().homedir });
+  if (download.kind === "metadata") {
+    if (download.reason === "not_downloaded") json(res, 404, { error: "attachment_not_downloaded" });
+    else if (download.reason === "too_large") json(res, 413, { error: "attachment_too_large" });
+    else if (variant === "preview") json(res, 415, { error: "attachment_preview_unavailable" });
+    else json(res, 404, { error: "attachment_not_found" });
+    return;
+  }
+  const data = download.body;
+  try {
+    if (res.destroyed) return;
+    res.writeHead(200, {
+      "content-type": download.mimeType,
+      "content-length": String(download.length),
+      "content-disposition": `attachment; filename*=UTF-8''${encodedFilename(download.filename)}`,
+      "cache-control": "private, no-store",
+      "x-content-type-options": "nosniff",
+    });
+    if (Buffer.isBuffer(data)) res.end(data);
+    else await pipeline(data, async function* (source) {
+      let remaining = download.length;
+      for await (const chunk of source) {
+        remaining -= chunk.length;
+        if (remaining < 0) throw new Error("Attachment file grew during transfer");
+        yield chunk;
+      }
+      if (remaining !== 0) throw new Error("Attachment file shrank during transfer");
+    }, res, { signal: AbortSignal.timeout(ATTACHMENT_RESPONSE_TIMEOUT_MS) });
+  } finally {
+    if (!Buffer.isBuffer(data)) data.destroy();
+  }
+}
+
 class RateLimiter {
   private entries: number[] = [];
 
@@ -267,7 +336,8 @@ export async function startHttp(runtime: ToolRuntime): Promise<void> {
       rejectAndClose(req, res, 400, { error: "invalid_request" });
       return;
     }
-    if (url.pathname !== "/mcp" || req.method !== "POST") {
+    const attachment = url.pathname === "/mcp/attachment";
+    if ((!attachment && url.pathname !== "/mcp") || req.method !== "POST") {
       rejectAndClose(req, res, req.method === "POST" ? 404 : 405, { error: "use POST /mcp" }, { allow: "POST" });
       return;
     }
@@ -280,6 +350,10 @@ export async function startHttp(runtime: ToolRuntime): Promise<void> {
       return;
     }
     try {
+      if (attachment) {
+        await sendAttachment(req, res, runtime);
+        return;
+      }
       const parsedBody = await readJsonBody(req);
       if (Array.isArray(parsedBody)) {
         throw new ImessageMcpError("INVALID_INPUT", "JSON-RPC batch requests are not supported");
@@ -294,6 +368,12 @@ export async function startHttp(runtime: ToolRuntime): Promise<void> {
       const response = await handler.fetch(webRequest, { authInfo, parsedBody });
       await writeResponse(res, response);
     } catch (error) {
+      if (attachment) {
+        process.stderr.write(`${JSON.stringify({ transport: "http", status: "error", reason: "attachment_failed" })}\n`);
+        if (!res.headersSent && !res.destroyed) json(res, 500, { error: "attachment_failed" });
+        else res.destroy();
+        return;
+      }
       const reason = error instanceof ImessageMcpError ? error.reason : "INVALID_INPUT";
       const status = reason === "QUERY_BUDGET_EXCEEDED" ? 413 : 400;
       process.stderr.write(JSON.stringify({ transport: "http", status: "error", reason }) + "\n");

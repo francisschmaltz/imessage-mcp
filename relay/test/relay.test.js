@@ -6,6 +6,7 @@ import test from "node:test";
 import { createActivityLogger } from "../src/activity.js";
 import { createRelay, DUO_CALLBACK } from "../src/app.js";
 import { loadConfig } from "../src/config.js";
+import { ATTACHMENT_PATH } from "../src/proxy.js";
 import { openStore } from "../src/store.js";
 import { databaseTest, testDatabase } from "./postgres.js";
 
@@ -74,6 +75,16 @@ async function start(t) {
       let bytes = "";
       for await (const chunk of req) bytes += chunk;
       macRequests.push({ name, authorization: req.headers.authorization, bytes });
+      if (req.url === ATTACHMENT_PATH) {
+        const file = `${name} synthetic attachment`;
+        res.writeHead(200, {
+          "content-type": "application/pdf",
+          "content-disposition": "attachment; filename*=UTF-8''fixture.pdf",
+          "content-length": String(Buffer.byteLength(file)),
+        });
+        res.end(file);
+        return;
+      }
       res.writeHead(200, { "content-type": "application/json" });
       res.end(JSON.stringify({ jsonrpc: "2.0", id: 1, result: { backend: name } }));
     }))}/mcp`,
@@ -193,6 +204,32 @@ function callMcp(client, token) {
     body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { marker: "synthetic-body" } }),
   });
 }
+
+test("attachment requests use the current OAuth user's Mac and respect revoked grants", databaseTest, async t => {
+  const { store, endpoint, backends, macRequests, logs, drainActivity } = await start(t);
+  const client = browser(endpoint);
+  const download = token => client(ATTACHMENT_PATH, {
+    method: "POST",
+    headers: { "content-type": "application/json", ...(token ? { authorization: `Bearer ${token}` } : {}) },
+    body: JSON.stringify({ attachment_id: 21, variant: "original" }),
+  });
+  assert.equal((await download()).status, 401);
+  for (const [index, name] of ["first", "second"].entries()) {
+    const connected = await connect(client, name);
+    const { access_token } = await exchange(client, connected);
+    const response = await download(access_token);
+    assert.equal(response.status, 200);
+    assert.equal(await response.text(), `${name} synthetic attachment`);
+    assert.equal(macRequests[index].authorization, `Bearer ${backends[index].token}`);
+    await store.saveUser({ email: `${name}@example.test`, enabled: false, backendUrl: backends[index].url });
+    assert.equal((await download(access_token)).status, 401);
+  }
+  assert.equal(macRequests.length, 2);
+  const successful = logs.filter(entry => entry.event === "attachment_request" && entry.result === "ok");
+  assert.equal(new Set(successful.map(entry => entry.accountId)).size, 2);
+  assert.doesNotMatch(JSON.stringify(logs), /attachment_id|fixture\.pdf|synthetic attachment|synthetic-backend-token/);
+  await drainActivity();
+});
 
 test("one Open WebUI client gets isolated grants with shared state, refresh and revocation", databaseTest, async t => {
   const { store, endpoint, backends, macRequests, logs, anotherRelay, drainActivity } = await start(t);

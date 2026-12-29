@@ -4,7 +4,7 @@ import { adminPage, verifyAdminForm } from "./admin.js";
 import { backendUrlFailure } from "./config.js";
 import { duoFailure } from "./duo.js";
 import { createOAuth, INTERACTION_PATH, MCP_METADATA, MCP_SCOPE } from "./oauth.js";
-import { proxyMcp } from "./proxy.js";
+import { ATTACHMENT_PATH, proxyAttachment, proxyMcp } from "./proxy.js";
 import { knownPostgresFailure } from "./startup-diagnostics.js";
 
 export const DUO_CALLBACK = "/oauth/duo/callback";
@@ -255,7 +255,7 @@ export function createRelay({ config, store, duo, checkHost, log = () => {} }) {
     respond(res, 200, "Signed out.");
   }
 
-  async function mcp(req, res) {
+  async function forwardMacRequest(req, res, attachment = false) {
     const started = performance.now();
     let result = "internal_error";
     let accountId;
@@ -299,14 +299,15 @@ export function createRelay({ config, store, duo, checkHost, log = () => {} }) {
         respond(res, 502, { error: result }, { connection: "close" });
         return;
       }
-      operation = "forward the MCP request to the assigned Mac";
-      result = await proxyMcp(req, res, backend, code => { warning = code; }, details => { diagnostic = details; });
+      operation = attachment ? "stream the attachment from the assigned Mac" : "forward the MCP request to the assigned Mac";
+      const forward = attachment ? proxyAttachment : proxyMcp;
+      result = await forward(req, res, backend, code => { warning = code; }, details => { diagnostic = details; });
     } catch (error) {
       diagnostic = requestFailure(error, operation);
       respondToFailure(res);
     } finally {
       log({
-        event: "mcp_request", result, accountId, warning,
+        event: attachment ? "attachment_request" : "mcp_request", result, accountId, warning,
         status: result === "internal_error" ? 500 : res.statusCode,
         durationMs: Math.round(performance.now() - started), ...diagnostic,
       });
@@ -348,7 +349,7 @@ export function createRelay({ config, store, duo, checkHost, log = () => {} }) {
     res.setHeader("cache-control", "no-store");
 
     const path = url.pathname;
-    if (path === "/mcp") return mcp(req, res);
+    if (path === "/mcp" || path === ATTACHMENT_PATH) return forwardMacRequest(req, res, path === ATTACHMENT_PATH);
     if (path === "/admin" || path === "/admin/logout") {
       request.operation = path === "/admin" ? "load the relay admin session or page" : "end the relay admin session";
       return admin(req, res, path);

@@ -2,13 +2,15 @@ import { postgresFailure } from "./startup-diagnostics.js";
 
 export const ACTIVITY_LIMIT = 100;
 
+const macRequestResults = new Set([
+  "ok", "origin_denied", "unauthorized", "backend_unassigned", "backend_url_denied",
+  "internal_error", "client_disconnected", "method_not_allowed", "unsupported_media_type",
+  "request_too_large", "request_timeout", "upstream_auth_failed", "upstream_error",
+  "upstream_invalid_response", "upstream_response_too_large", "upstream_unavailable", "upstream_timeout",
+]);
 const results = new Map([
-  ["mcp_request", new Set([
-    "ok", "origin_denied", "unauthorized", "backend_unassigned", "backend_url_denied",
-    "internal_error", "client_disconnected", "method_not_allowed", "unsupported_media_type",
-    "request_too_large", "request_timeout", "upstream_auth_failed", "upstream_error",
-    "upstream_invalid_response", "upstream_response_too_large", "upstream_unavailable", "upstream_timeout",
-  ])],
+  ["mcp_request", macRequestResults],
+  ["attachment_request", new Set([...macRequestResults, "invalid_attachment_request", "attachment_too_large"])],
   ["mcp_sign_in", new Set(["ok", "denied"])],
   ["admin_sign_in", new Set(["ok", "denied"])],
   ["duo_sign_in", new Set(["failed"])],
@@ -20,7 +22,7 @@ const accountIdPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3
 
 function activityEntry({ event, result, warning, status, durationMs, accountId }) {
   if (!results.get(event)?.has(result)) return undefined;
-  const request = event === "mcp_request";
+  const request = event === "mcp_request" || event === "attachment_request";
   const hasAccountId = typeof accountId === "string" && accountId.length === 36 && accountIdPattern.test(accountId);
   return {
     time: new Date(),

@@ -12,7 +12,7 @@
 import { execFileSync, spawn, spawnSync, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
 import { once } from "node:events";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, copyFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, copyFileSync, rmSync, symlinkSync, truncateSync, writeFileSync } from "node:fs";
 import { request as httpRequest } from "node:http";
 import { createServer as createNetServer } from "node:net";
 import { homedir, tmpdir } from "node:os";
@@ -1085,6 +1085,9 @@ describe("http transport", () => {
     expect(await malformedRequest({ authorization, host: "foreign.example" })).toBe(403);
     expect(await malformedRequest({ authorization, origin: "https://foreign.example" })).toBe(403);
     expect(await malformedRequest({ authorization, host: "mini.example", origin: "https://client.example" })).toBe(400);
+    const redactedDownload = await fetch(new URL("/mcp/attachment", url), { method: "POST", headers: { authorization } });
+    expect(redactedDownload.status).toBe(403);
+    expect(await redactedDownload.json()).toEqual({ error: "full_privacy_required" });
 
     const transport = new StreamableHTTPClientTransport(url, {
       authProvider: { token: async () => token },
@@ -1097,6 +1100,94 @@ describe("http transport", () => {
       name: "search_messages_semantic", arguments: { query: "a synthetic paraphrase" },
     });
     expect(structuredError(semantic).reason).toBe("PRIVACY_RESTRICTED");
+  });
+
+  it("streams originals only from the authorized live test archive and rejects unavailable files", async () => {
+    const fixture = trackFixture(createFixture());
+    const messages = path.join(fixture.directory, "Library", "Messages");
+    const attachments = path.join(messages, "Attachments");
+    mkdirSync(attachments, { recursive: true });
+    const live = path.join(messages, "chat.db");
+    copyFileSync(fixture.databasePath, live);
+    const photo = path.join(attachments, "photo.png");
+    const outside = path.join(fixture.directory, "private.bin");
+    const tooLarge = path.join(attachments, "huge.bin");
+    const video = path.join(attachments, "video.mp4");
+    writeFileSync(photo, "synthetic attachment bytes");
+    writeFileSync(outside, "should never be downloaded");
+    symlinkSync(outside, path.join(attachments, "outside.bin"));
+    writeFileSync(tooLarge, "");
+    truncateSync(tooLarge, 50_000_000);
+    writeFileSync(video, "");
+    truncateSync(video, 5 * 1024 * 1024);
+    const writer = new Database(live);
+    try {
+      writer.exec(`
+        UPDATE attachment SET filename = '~/Library/Messages/Attachments/photo.png', transfer_name = 'photo-é.png' WHERE ROWID = 1;
+        INSERT INTO attachment(ROWID,guid,filename) VALUES
+          (2,'outside','~/Library/Messages/Attachments/outside.bin'),
+          (3,'large','~/Library/Messages/Attachments/huge.bin'),
+          (4,'missing','~/Library/Messages/Attachments/missing.bin'),
+          (5,'orphan','~/Library/Messages/Attachments/photo.png'),
+          (6,'video','~/Library/Messages/Attachments/video.mp4');
+        INSERT INTO message_attachment_join(message_id,attachment_id) VALUES (7,2),(7,3),(7,4),(7,6);
+      `);
+    } finally {
+      writer.close();
+    }
+    // Redirect the OS account home inside this child only to exercise the genuine live route with synthetic data.
+    const preload = `import os from 'node:os'; import { syncBuiltinESMExports } from 'node:module';
+      const original = os.userInfo;
+      os.userInfo = (...args) => ({ ...original(...args), homedir: process.env.IMESSAGE_TEST_HOME });
+      syncBuiltinESMExports();`;
+    const port = await freePort();
+    const token = randomToken();
+    const child = trackChild(spawn(process.execPath, [
+      "--import", `data:text/javascript;base64,${Buffer.from(preload).toString("base64")}`, binPath,
+      "--transport", "http", "--port", String(port), "--contacts", "none", "--privacy", "full",
+    ], {
+      cwd: serverRoot,
+      env: baseEnv({ IMESSAGE_TEST_HOME: fixture.directory, IMESSAGE_API_TOKEN: token, IMESSAGE_DB: undefined }),
+      stdio: ["ignore", "ignore", "pipe"],
+    }));
+    await waitForHttpReady(child);
+    const endpoint = `http://127.0.0.1:${port}/mcp/attachment`;
+    const download = (attachment_id: number, headers: Record<string, string> = {}) => fetch(endpoint, {
+      method: "POST",
+      headers: { "content-type": "application/json", authorization: `Bearer ${token}`, ...headers },
+      body: JSON.stringify({ attachment_id, variant: "original" }),
+    });
+    const denied = await download(1, { authorization: "" });
+    expect(denied.status).toBe(401);
+    await denied.text();
+    const blockedOrigin = await download(1, { origin: "https://foreign.example" });
+    expect(blockedOrigin.status).toBe(403);
+    await blockedOrigin.text();
+    const response = await download(1);
+    expect(response.status).toBe(200);
+    expect(response.headers.get("content-type")).toBe("image/png");
+    expect(response.headers.get("content-disposition")).toBe("attachment; filename*=UTF-8''photo-%C3%A9.png");
+    expect(response.headers.get("content-length")).toBe(String(Buffer.byteLength("synthetic attachment bytes")));
+    expect(await response.text()).toBe("synthetic attachment bytes");
+    const largeResponse = await download(6);
+    expect(largeResponse.status).toBe(200);
+    expect(largeResponse.headers.get("content-type")).toBe("video/mp4");
+    expect((await largeResponse.arrayBuffer()).byteLength).toBe(5 * 1024 * 1024);
+    for (const [id, status, reason] of [[2, 404, "attachment_not_found"], [3, 413, "attachment_too_large"],
+      [4, 404, "attachment_not_downloaded"], [5, 404, "attachment_not_found"]] as const) {
+      const unavailable = await download(id);
+      expect(unavailable.status).toBe(status);
+      expect(await unavailable.json()).toEqual({ error: reason });
+    }
+    const retraction = new Database(live);
+    try {
+      retraction.exec("UPDATE message SET date_retracted = 1 WHERE ROWID = 7");
+    } finally {
+      retraction.close();
+    }
+    const removed = await download(1);
+    expect(removed.status).toBe(404);
+    expect(await removed.json()).toEqual({ error: "attachment_not_found" });
   });
 
   it.each(["::", "localhost", "192.0.2.1", "127.0.0.1:3000"])("rejects invalid bind address %s", (address) => {

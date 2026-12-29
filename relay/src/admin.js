@@ -7,6 +7,7 @@ const MAX_FORM_BYTES = 24 * 1024;
 const LOGS_PATH = '/admin?tab=logs';
 const eventLabels = {
   mcp_request: 'MCP request',
+  attachment_request: 'Attachment request',
   mcp_sign_in: 'MCP sign-in',
   duo_sign_in: 'Duo sign-in',
   admin_sign_in: 'Admin sign-in',
@@ -15,6 +16,8 @@ const eventLabels = {
 };
 const resultLabels = {
   ok: 'OK',
+  invalid_attachment_request: 'Invalid attachment request',
+  attachment_too_large: 'Attachment too large',
   backend_unassigned: 'No backend assigned',
   upstream_auth_failed: 'Backend rejected authentication',
   upstream_unavailable: 'Backend unavailable',
