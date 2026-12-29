@@ -40,7 +40,7 @@ To enable transcription, set the endpoint, model, and one token source in the re
 
 Use HTTPS or send HTTP over an encrypted private network to protect the voice recording and bearer token in transit.
 
-Send an authenticated `POST /mcp/attachment` to the relay with `attachment_id` and `"variant": "transcript"`. The assigned Mac must serve the live archive in full privacy mode. The relay streams the original audio or a WAV preview to the provider as multipart form data and returns JSON with a `text` field. The relay keeps no copy of the audio or transcript. Uploads are limited to 25,000,000 bytes and responses to 16 KiB. The provider request has a 45-second timeout within the relay's 60-second total deadline.
+Send an authenticated `POST /mcp/attachment` to the relay with `attachment_id` and `"variant": "transcript"`. The assigned Mac must serve the live archive in full privacy mode. The relay streams the original audio or a converted WAV to the provider as multipart form data and returns JSON with a `text` field. Open WebUI attaches the original audio and passes the transcript to the chat model in the tool result. The relay keeps no copy of the audio or transcript. Uploads are limited to 25,000,000 bytes and responses to 16 KiB. The provider request has a 45-second timeout within the relay's 60-second total deadline.
 
 ## Operate
 
