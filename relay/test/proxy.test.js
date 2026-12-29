@@ -96,7 +96,7 @@ test("attachment stream enforces the file limit and only returns approved upstre
   const { relayUrl, diagnostics } = await startProxy(t, async (req, res) => {
     for await (const _chunk of req) { /* finish reading the selection */ }
     if (status === 200) {
-      res.writeHead(200, { ...downloadHeaders, "content-length": "50000000" });
+      res.writeHead(200, { ...downloadHeaders, "content-length": "150000000" });
       res.flushHeaders();
       return;
     }

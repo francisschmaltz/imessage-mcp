@@ -202,7 +202,7 @@ function encodedFilename(filename: string): string {
   return encodeURIComponent(filename).replace(/['()*]/gu, (char) => `%${char.charCodeAt(0).toString(16).toUpperCase()}`);
 }
 
-async function sendAttachment(req: IncomingMessage, res: ServerResponse, runtime: ToolRuntime): Promise<void> {
+async function sendAttachment(req: IncomingMessage, res: ServerResponse, runtime: ToolRuntime, direct: boolean): Promise<void> {
   if (runtime.config.privacy_ceiling !== "full") {
     rejectAndClose(req, res, 403, { error: "full_privacy_required" });
     return;
@@ -219,9 +219,11 @@ async function sendAttachment(req: IncomingMessage, res: ServerResponse, runtime
     if (!res.destroyed) rejectAndClose(req, res, status, { error: "invalid_attachment_request" });
     return;
   }
-  const { attachment_id, variant } = (body ?? {}) as Record<string, unknown>;
+  const { attachment_id, variant, reference } = (body ?? {}) as Record<string, unknown>;
+  const alternateVariant = direct ? "inspect" : "preview";
   if (typeof attachment_id !== "number" || !Number.isSafeInteger(attachment_id) || attachment_id <= 0 ||
-    (variant !== "preview" && variant !== "original")) {
+    (variant !== "original" && variant !== alternateVariant) ||
+    (direct && variant === "original" && (typeof reference !== "string" || !/^[A-Za-z0-9_-]{43}$/.test(reference)))) {
     json(res, 400, { error: "invalid_attachment_request" });
     return;
   }
@@ -230,7 +232,12 @@ async function sendAttachment(req: IncomingMessage, res: ServerResponse, runtime
     json(res, 404, { error: "attachment_not_found" });
     return;
   }
-  const download = await openAttachmentDownload(record, variant, { home: userInfo().homedir });
+  const fileVariant = variant === "original" ? (direct ? "stream" : "original") : alternateVariant;
+  const download = await openAttachmentDownload(record, fileVariant, {
+    home: userInfo().homedir,
+    range: req.headers.range,
+    reference: typeof reference === "string" ? reference : undefined,
+  });
   if (download.kind === "metadata") {
     if (download.reason === "not_downloaded") json(res, 404, { error: "attachment_not_downloaded" });
     else if (download.reason === "too_large") json(res, 413, { error: "attachment_too_large" });
@@ -238,15 +245,30 @@ async function sendAttachment(req: IncomingMessage, res: ServerResponse, runtime
     else json(res, 404, { error: "attachment_not_found" });
     return;
   }
+  if (download.kind === "inspection") {
+    json(res, 200, { size: download.size, reference: download.reference }, { "cache-control": "private, no-store" });
+    return;
+  }
+  if (download.kind === "range_unsatisfiable") {
+    json(res, 416, { error: "attachment_range_unsatisfiable" }, {
+      "accept-ranges": "bytes",
+      "content-range": `bytes */${download.size}`,
+      "cache-control": "private, no-store",
+    });
+    return;
+  }
   const data = download.body;
+  const range = download.range;
   try {
     if (res.destroyed) return;
-    res.writeHead(200, {
+    res.writeHead(range ? 206 : 200, {
       "content-type": download.mimeType,
       "content-length": String(download.length),
       "content-disposition": `attachment; filename*=UTF-8''${encodedFilename(download.filename)}`,
       "cache-control": "private, no-store",
       "x-content-type-options": "nosniff",
+      ...(direct ? { "accept-ranges": "bytes" } : {}),
+      ...(range ? { "content-range": `bytes ${range.start}-${range.end}/${range.size}` } : {}),
     });
     if (Buffer.isBuffer(data)) res.end(data);
     else await pipeline(data, async function* (source) {
@@ -257,7 +279,10 @@ async function sendAttachment(req: IncomingMessage, res: ServerResponse, runtime
         yield chunk;
       }
       if (remaining !== 0) throw new Error("Attachment file shrank during transfer");
-    }, res, { signal: AbortSignal.timeout(ATTACHMENT_RESPONSE_TIMEOUT_MS) });
+    }, res, {
+      // Direct streams use the server's socket idle timeout.
+      signal: direct ? undefined : AbortSignal.timeout(ATTACHMENT_RESPONSE_TIMEOUT_MS),
+    });
   } finally {
     if (!Buffer.isBuffer(data)) data.destroy();
   }
@@ -336,7 +361,8 @@ export async function startHttp(runtime: ToolRuntime): Promise<void> {
       rejectAndClose(req, res, 400, { error: "invalid_request" });
       return;
     }
-    const attachment = url.pathname === "/mcp/attachment";
+    const directAttachment = url.pathname === "/mcp/attachment/stream";
+    const attachment = directAttachment || url.pathname === "/mcp/attachment";
     if ((!attachment && url.pathname !== "/mcp") || req.method !== "POST") {
       rejectAndClose(req, res, req.method === "POST" ? 404 : 405, { error: "use POST /mcp" }, { allow: "POST" });
       return;
@@ -351,7 +377,7 @@ export async function startHttp(runtime: ToolRuntime): Promise<void> {
     }
     try {
       if (attachment) {
-        await sendAttachment(req, res, runtime);
+        await sendAttachment(req, res, runtime, directAttachment);
         return;
       }
       const parsedBody = await readJsonBody(req);

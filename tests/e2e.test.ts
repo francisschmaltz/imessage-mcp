@@ -12,7 +12,7 @@
 import { execFileSync, spawn, spawnSync, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
 import { once } from "node:events";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, copyFileSync, rmSync, symlinkSync, truncateSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, copyFileSync, renameSync, rmSync, symlinkSync, truncateSync, writeFileSync } from "node:fs";
 import { request as httpRequest } from "node:http";
 import { createServer as createNetServer } from "node:net";
 import { homedir, tmpdir } from "node:os";
@@ -1085,9 +1085,11 @@ describe("http transport", () => {
     expect(await malformedRequest({ authorization, host: "foreign.example" })).toBe(403);
     expect(await malformedRequest({ authorization, origin: "https://foreign.example" })).toBe(403);
     expect(await malformedRequest({ authorization, host: "mini.example", origin: "https://client.example" })).toBe(400);
-    const redactedDownload = await fetch(new URL("/mcp/attachment", url), { method: "POST", headers: { authorization } });
-    expect(redactedDownload.status).toBe(403);
-    expect(await redactedDownload.json()).toEqual({ error: "full_privacy_required" });
+    for (const attachmentPath of ["/mcp/attachment", "/mcp/attachment/stream"]) {
+      const redactedDownload = await fetch(new URL(attachmentPath, url), { method: "POST", headers: { authorization } });
+      expect(redactedDownload.status).toBe(403);
+      expect(await redactedDownload.json()).toEqual({ error: "full_privacy_required" });
+    }
 
     const transport = new StreamableHTTPClientTransport(url, {
       authProvider: { token: async () => token },
@@ -1113,13 +1115,16 @@ describe("http transport", () => {
     const outside = path.join(fixture.directory, "private.bin");
     const tooLarge = path.join(attachments, "huge.bin");
     const video = path.join(attachments, "video.mp4");
+    const directMaximum = path.join(attachments, "direct-maximum.bin");
     writeFileSync(photo, "synthetic attachment bytes");
     writeFileSync(outside, "should never be downloaded");
     symlinkSync(outside, path.join(attachments, "outside.bin"));
     writeFileSync(tooLarge, "");
-    truncateSync(tooLarge, 50_000_000);
+    truncateSync(tooLarge, 150_000_000);
     writeFileSync(video, "");
     truncateSync(video, 5 * 1024 * 1024);
+    writeFileSync(directMaximum, "");
+    truncateSync(directMaximum, 5_000_000_000);
     const writer = new Database(live);
     try {
       writer.exec(`
@@ -1129,8 +1134,9 @@ describe("http transport", () => {
           (3,'large','~/Library/Messages/Attachments/huge.bin'),
           (4,'missing','~/Library/Messages/Attachments/missing.bin'),
           (5,'orphan','~/Library/Messages/Attachments/photo.png'),
-          (6,'video','~/Library/Messages/Attachments/video.mp4');
-        INSERT INTO message_attachment_join(message_id,attachment_id) VALUES (7,2),(7,3),(7,4),(7,6);
+          (6,'video','~/Library/Messages/Attachments/video.mp4'),
+          (7,'maximum','~/Library/Messages/Attachments/direct-maximum.bin');
+        INSERT INTO message_attachment_join(message_id,attachment_id) VALUES (7,2),(7,3),(7,4),(7,6),(7,7);
       `);
     } finally {
       writer.close();
@@ -1152,15 +1158,19 @@ describe("http transport", () => {
     }));
     await waitForHttpReady(child);
     const endpoint = `http://127.0.0.1:${port}/mcp/attachment`;
-    const download = (attachment_id: number, headers: Record<string, string> = {}) => fetch(endpoint, {
-      method: "POST",
-      headers: { "content-type": "application/json", authorization: `Bearer ${token}`, ...headers },
-      body: JSON.stringify({ attachment_id, variant: "original" }),
-    });
-    const denied = await download(1, { authorization: "" });
+    const download = (attachment_id: number, {
+      direct = false, headers = {}, variant = "original", reference,
+    }: { direct?: boolean; headers?: Record<string, string>; variant?: string; reference?: string } = {}) => {
+      return fetch(direct ? `${endpoint}/stream` : endpoint, {
+        method: "POST",
+        headers: { "content-type": "application/json", authorization: `Bearer ${token}`, ...headers },
+        body: JSON.stringify({ attachment_id, variant, reference }),
+      });
+    };
+    const denied = await download(1, { headers: { authorization: "" } });
     expect(denied.status).toBe(401);
     await denied.text();
-    const blockedOrigin = await download(1, { origin: "https://foreign.example" });
+    const blockedOrigin = await download(1, { headers: { origin: "https://foreign.example" } });
     expect(blockedOrigin.status).toBe(403);
     await blockedOrigin.text();
     const response = await download(1);
@@ -1179,6 +1189,52 @@ describe("http transport", () => {
       expect(unavailable.status).toBe(status);
       expect(await unavailable.json()).toEqual({ error: reason });
     }
+    const unauthorizedInspection = await download(3, { direct: true, headers: { authorization: "" }, variant: "inspect" });
+    expect(unauthorizedInspection.status).toBe(401);
+    await unauthorizedInspection.json();
+    const outsideInspection = await download(2, { direct: true, variant: "inspect" });
+    expect(outsideInspection.status).toBe(404);
+    await outsideInspection.json();
+    const inspection = await download(3, { direct: true, variant: "inspect" });
+    expect(inspection.status).toBe(200);
+    const largeFile = await inspection.json();
+    expect(largeFile).toEqual({ size: 150_000_000, reference: expect.stringMatching(/^[A-Za-z0-9_-]{43}$/) });
+    const forbiddenPreview = await download(1, { direct: true, variant: "preview" });
+    expect(forbiddenPreview.status).toBe(400);
+    await forbiddenPreview.json();
+    const missingReference = await download(1, { direct: true });
+    expect(missingReference.status).toBe(400);
+    await missingReference.json();
+    const photoInspection = await download(1, { direct: true, variant: "inspect" });
+    expect(photoInspection.status).toBe(200);
+    const { reference: photoReference } = await photoInspection.json();
+    const directOriginal = await download(1, { direct: true, reference: photoReference });
+    expect(directOriginal.status).toBe(200);
+    expect(directOriginal.headers.get("accept-ranges")).toBe("bytes");
+    expect(await directOriginal.text()).toBe("synthetic attachment bytes");
+    const maximumInspection = await download(7, { direct: true, variant: "inspect" });
+    expect(maximumInspection.status).toBe(200);
+    const { reference: maximumReference, size: maximumSize } = await maximumInspection.json();
+    expect(maximumSize).toBe(5_000_000_000);
+    const partial = await download(7, { direct: true, reference: maximumReference, headers: { range: "bytes=4999999997-" } });
+    expect(partial.status).toBe(206);
+    expect(partial.headers.get("content-range")).toBe("bytes 4999999997-4999999999/5000000000");
+    expect(partial.headers.get("content-length")).toBe("3");
+    expect(new Uint8Array(await partial.arrayBuffer())).toEqual(new Uint8Array(3));
+    const invalidRange = await download(7, { direct: true, reference: maximumReference, headers: { range: "bytes=5000000000-" } });
+    expect(invalidRange.status).toBe(416);
+    expect(invalidRange.headers.get("content-range")).toBe("bytes */5000000000");
+    expect(await invalidRange.json()).toEqual({ error: "attachment_range_unsatisfiable" });
+    truncateSync(directMaximum, 5_000_000_001);
+    const overMaximum = await download(7, { direct: true, variant: "inspect" });
+    expect(overMaximum.status).toBe(413);
+    expect(await overMaximum.json()).toEqual({ error: "attachment_too_large" });
+    const replacement = path.join(attachments, "replacement.png");
+    writeFileSync(replacement, "synthetic attachment bytez");
+    renameSync(replacement, photo);
+    const changed = await download(1, { direct: true, reference: photoReference });
+    expect(changed.status).toBe(404);
+    expect(await changed.json()).toEqual({ error: "attachment_not_found" });
     const retraction = new Database(live);
     try {
       retraction.exec("UPDATE message SET date_retracted = 1 WHERE ROWID = 7");
@@ -1188,6 +1244,9 @@ describe("http transport", () => {
     const removed = await download(1);
     expect(removed.status).toBe(404);
     expect(await removed.json()).toEqual({ error: "attachment_not_found" });
+    const removedLink = await download(3, { direct: true, reference: largeFile.reference });
+    expect(removedLink.status).toBe(404);
+    expect(await removedLink.json()).toEqual({ error: "attachment_not_found" });
   });
 
   it.each(["::", "localhost", "192.0.2.1", "127.0.0.1:3000"])("rejects invalid bind address %s", (address) => {

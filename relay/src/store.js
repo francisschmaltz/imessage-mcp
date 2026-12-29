@@ -103,6 +103,9 @@ export async function openStore(pool, stateKey) {
           consumed bigint,
           PRIMARY KEY (model, id)
         );
+        ALTER TABLE relay_oauth_records
+          ADD COLUMN IF NOT EXISTS attachment_generation text NOT NULL DEFAULT '',
+          ADD COLUMN IF NOT EXISTS attachment_links_until timestamptz;
         CREATE INDEX IF NOT EXISTS relay_oauth_uid ON relay_oauth_records (model, uid) WHERE uid IS NOT NULL;
         CREATE INDEX IF NOT EXISTS relay_oauth_user_code ON relay_oauth_records (model, user_code) WHERE user_code IS NOT NULL;
         CREATE INDEX IF NOT EXISTS relay_oauth_grant ON relay_oauth_records (grant_id) WHERE grant_id IS NOT NULL;
@@ -276,27 +279,63 @@ export async function openStore(pool, stateKey) {
     return row && { id: row.id, email: row.email, enabled: row.enabled, backendUrl: row.backend_url };
   }
 
-  async function findBackend(id, bearer, onDenied) {
+  function backendFor(row) {
+    return { url: row.backend_url, token: unseal(row.backend_secret, ["backend", row.id, row.backend_url]) };
+  }
+
+  function attachmentAssignment(row) {
+    return index("attachment assignment", JSON.stringify([
+      row.issuer, row.subject, row.backend_url, row.backend_secret.toString("hex"),
+    ]));
+  }
+
+  async function findBackend(id, bearer, onDenied, { attachmentLink = false } = {}) {
     const token = index("AccessToken", bearer);
     if (bearer !== undefined && !token) return undefined;
     const { rows: [row] } = await pool.query(`
-      SELECT id, enabled, backend_url, backend_secret, ($2::text IS NULL OR EXISTS (
-        SELECT 1 FROM relay_oauth_records AS token
+      SELECT users.id, users.enabled, users.backend_url, users.backend_secret, users.issuer, users.subject,
+        access_grant.grant_id, access_grant.attachment_generation
+      FROM relay_users AS users
+      LEFT JOIN (
+        SELECT grant_record.id AS grant_id, grant_record.attachment_generation
+        FROM relay_oauth_records AS token
         JOIN relay_oauth_records AS grant_record ON grant_record.model = 'Grant'
           AND grant_record.id = token.grant_id AND grant_record.account = token.account
           AND (grant_record.expires_at IS NULL OR grant_record.expires_at > clock_timestamp())
         WHERE token.model = 'AccessToken' AND token.id = $2 AND token.account = $3
           AND (token.expires_at IS NULL OR token.expires_at > clock_timestamp())
-      )) AS grant_active
-      FROM relay_users WHERE id = $1
+      ) AS access_grant ON true
+      WHERE users.id = $1
     `, [id, token, index("account", id)]);
     const denial = !row ? "account_not_invited" : !row.enabled ? "account_disabled"
-      : !row.backend_url ? "account_backend_missing" : !row.grant_active ? "mcp_grant_inactive" : undefined;
+      : !row.backend_url ? "account_backend_missing"
+      : (token && !row.grant_id) || (attachmentLink && (!row.grant_id || !row.issuer)) ? "mcp_grant_inactive" : undefined;
     if (denial) {
       onDenied?.(denial);
       return undefined;
     }
-    return { url: row.backend_url, token: unseal(row.backend_secret, ["backend", row.id, row.backend_url]) };
+    const backend = backendFor(row);
+    if (attachmentLink) {
+      backend.attachmentBinding = {
+        grant: row.grant_id, generation: row.attachment_generation, assignment: attachmentAssignment(row),
+      };
+    }
+    return backend;
+  }
+
+  async function findAttachmentBackend(id, binding) {
+    if (!binding || typeof binding.grant !== "string" || typeof binding.generation !== "string"
+      || typeof binding.assignment !== "string") return undefined;
+    const { rows: [row] } = await pool.query(`
+      SELECT id, backend_url, backend_secret, issuer, subject
+      FROM relay_users WHERE id = $1 AND enabled AND backend_url IS NOT NULL AND issuer IS NOT NULL
+        AND EXISTS (
+          SELECT 1 FROM relay_oauth_records
+          WHERE model = 'Grant' AND id = $2 AND attachment_generation = $3 AND account = $4
+            AND (expires_at IS NULL OR expires_at > clock_timestamp() OR attachment_links_until > clock_timestamp())
+        )
+    `, [id, binding.grant, binding.generation, index("account", id)]);
+    return row && attachmentAssignment(row) === binding.assignment ? backendFor(row) : undefined;
   }
 
   function oauthPayload(record) {
@@ -329,15 +368,16 @@ export async function openStore(pool, stateKey) {
       const accountId = payload.accountId ?? payload.session?.accountId;
       const account = index("account", accountId);
       const grant = GRANT_MODELS.has(model) ? index("Grant", payload.grantId) : null;
+      const generation = model === "Grant" ? randomUUID() : "";
 
       const write = (client) => client.query(`
-        INSERT INTO relay_oauth_records (model, id, payload, expires_at, uid, user_code, grant_id, account)
-          VALUES ($1, $2, $3, clock_timestamp() + $4::double precision * interval '1 second', $5, $6, $7, $8)
+        INSERT INTO relay_oauth_records (model, id, payload, expires_at, uid, user_code, grant_id, account, attachment_generation)
+          VALUES ($1, $2, $3, clock_timestamp() + $4::double precision * interval '1 second', $5, $6, $7, $8, $9)
         ON CONFLICT (model, id) DO UPDATE SET payload = excluded.payload, expires_at = excluded.expires_at,
           updated_at = excluded.updated_at, uid = excluded.uid, user_code = excluded.user_code,
           grant_id = excluded.grant_id, account = excluded.account, consumed = NULL
       `, [model, key, seal(payload, ["oauth", model, key]), lifetime,
-        index("uid", payload.uid), index("user_code", payload.userCode), grant, account]);
+        index("uid", payload.uid), index("user_code", payload.userCode), grant, account, generation]);
 
       // Take the same account lock as saveUser so issuance and revocation cannot race.
       if (account && (model === "Grant" || GRANT_MODELS.has(model))) {
@@ -384,7 +424,14 @@ export async function openStore(pool, stateKey) {
       await pool.query("DELETE FROM relay_oauth_records WHERE model = $1 AND id = $2", [model, index(model, id)]);
     },
     async revokeByGrantId(id) {
-      await pool.query("DELETE FROM relay_oauth_records WHERE grant_id = $1", [index("Grant", id)]);
+      // Access-token revocation can delete the token family while retaining its grant.
+      await pool.query(`
+        WITH invalidate_links AS (
+          UPDATE relay_oauth_records SET attachment_generation = $2, attachment_links_until = NULL
+          WHERE model = 'Grant' AND id = $1
+        )
+        DELETE FROM relay_oauth_records WHERE grant_id = $1
+      `, [index("Grant", id), randomUUID()]);
     },
   });
 
@@ -397,9 +444,33 @@ export async function openStore(pool, stateKey) {
     `, [kind, key, seal(value, ["transient", kind, key]), ttlSeconds]);
   }
 
+  async function putAttachmentLink(id, value, ttlSeconds) {
+    if (!Number.isFinite(ttlSeconds) || ttlSeconds <= 0) throw new Error("Set a positive state lifetime.");
+    const kind = "attachment-link";
+    const key = index(`transient:${kind}`, id);
+    const { accountId, binding } = value;
+    // Keep the grant's revocation marker for the link's lifetime without extending OAuth access.
+    const { rowCount } = await pool.query(`
+      WITH link_deadline AS (
+        SELECT statement_timestamp() + $4::double precision * interval '1 second' AS expires_at
+      ), retain_grant AS (
+        UPDATE relay_oauth_records SET attachment_links_until = GREATEST(attachment_links_until, link_deadline.expires_at)
+        FROM link_deadline
+        WHERE model = 'Grant' AND id = $5 AND account = $6 AND attachment_generation = $7
+          AND (relay_oauth_records.expires_at IS NULL OR relay_oauth_records.expires_at > clock_timestamp())
+        RETURNING link_deadline.expires_at
+      )
+      INSERT INTO relay_transient_records (kind, id, payload, expires_at)
+      SELECT $1, $2, $3, expires_at FROM retain_grant
+      ON CONFLICT (kind, id) DO UPDATE SET payload = excluded.payload, expires_at = excluded.expires_at
+    `, [kind, key, seal(value, ["transient", kind, key]), ttlSeconds,
+      binding.grant, index("account", accountId), binding.generation]);
+    return rowCount === 1;
+  }
+
   return {
     listUsers, listHostChecks, getHostCheck, recordHostStatus,
-    saveUser, bindIdentity, findUser, findBackend, adapter, putTransient,
+    saveUser, bindIdentity, findUser, findBackend, findAttachmentBackend, adapter, putTransient, putAttachmentLink,
     async appendActivity({ time, event, result, warning, status, durationMs, accountId }) {
       // Reusing slots bounds the table across allocations. A delayed write can't replace a newer one.
       await pool.query(`
@@ -449,7 +520,8 @@ export async function openStore(pool, stateKey) {
     },
     async prune() {
       await pool.query(`
-        DELETE FROM relay_oauth_records WHERE expires_at <= clock_timestamp();
+        DELETE FROM relay_oauth_records WHERE expires_at <= clock_timestamp()
+          AND (attachment_links_until IS NULL OR attachment_links_until <= clock_timestamp());
         DELETE FROM relay_transient_records WHERE expires_at <= clock_timestamp();
       `);
     },

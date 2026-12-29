@@ -6,7 +6,7 @@ import test from "node:test";
 import { createActivityLogger } from "../src/activity.js";
 import { createRelay, DUO_CALLBACK } from "../src/app.js";
 import { loadConfig } from "../src/config.js";
-import { ATTACHMENT_PATH } from "../src/proxy.js";
+import { ATTACHMENT_LINK_PATH, ATTACHMENT_PATH } from "../src/proxy.js";
 import { openStore } from "../src/store.js";
 import { databaseTest, testDatabase } from "./postgres.js";
 
@@ -16,6 +16,7 @@ const redirectUri = "https://chat.example.test/oauth/clients/mcp:imessage/callba
 const webuiSecret = "synthetic-client-secret-for-relay-tests";
 const duoIssuer = "https://duo.example.test/oidc/test";
 const scope = "imessage:read";
+const syntheticReference = createHash("sha256").update("synthetic fixture").digest("base64url");
 
 async function listen(t, server) {
   server.listen(0, "127.0.0.1");
@@ -74,7 +75,44 @@ async function start(t) {
     url: `${await listen(t, createServer(async (req, res) => {
       let bytes = "";
       for await (const chunk of req) bytes += chunk;
-      macRequests.push({ name, authorization: req.headers.authorization, bytes });
+      macRequests.push({ name, authorization: req.headers.authorization, bytes, range: req.headers.range });
+      if (req.url === `${ATTACHMENT_PATH}/stream`) {
+        const { attachment_id, variant, reference } = JSON.parse(bytes);
+        const file = `${name} synthetic download`;
+        const size = attachment_id === 23 ? file.length : attachment_id === 21 ? 5_000_000_000 : 5_000_000_001;
+        if (variant === "inspect") {
+          res.writeHead(200, { "content-type": "application/json" });
+          res.end(JSON.stringify({ size, reference: syntheticReference }));
+          return;
+        }
+        if (reference !== syntheticReference) {
+          res.writeHead(404, { "content-type": "application/json" });
+          res.end('{"error":"attachment_not_found"}');
+          return;
+        }
+        if (attachment_id === 23) {
+          res.writeHead(200, {
+            "content-type": "application/pdf",
+            "content-disposition": "attachment; filename*=UTF-8''fixture.pdf",
+            "content-length": String(size),
+          });
+          res.end(file);
+          return;
+        }
+        if (req.headers.range === "bytes=5000000000-") {
+          res.writeHead(416, { "content-range": `bytes */${size}` });
+          res.end();
+          return;
+        }
+        res.writeHead(206, {
+          "content-type": "video/mp4",
+          "content-disposition": "attachment; filename*=UTF-8''fixture.mp4",
+          "content-length": "1",
+          "content-range": `bytes 4999999999-4999999999/${size}`,
+        });
+        res.end(name[0]);
+        return;
+      }
       if (req.url === ATTACHMENT_PATH) {
         const file = `${name} synthetic attachment`;
         res.writeHead(200, {
@@ -228,6 +266,78 @@ test("attachment requests use the current OAuth user's Mac and respect revoked g
   const successful = logs.filter(entry => entry.event === "attachment_request" && entry.result === "ok");
   assert.equal(new Set(successful.map(entry => entry.accountId)).size, 2);
   assert.doesNotMatch(JSON.stringify(logs), /attachment_id|fixture\.pdf|synthetic attachment|synthetic-backend-token/);
+  await drainActivity();
+});
+
+test("large attachment links survive a relay restart, stream ranges, and expire on Mac reassignment", databaseTest, async t => {
+  const { store, endpoint, backends, anotherRelay, macRequests, logs, drainActivity } = await start(t);
+  const client = browser(endpoint);
+  const { access_token } = await exchange(client, await connect(client, "first"));
+  const mint = (attachmentId, token) => client(ATTACHMENT_LINK_PATH, {
+    method: "POST",
+    headers: { "content-type": "application/json", ...(token ? { authorization: `Bearer ${token}` } : {}) },
+    body: JSON.stringify({ attachment_id: attachmentId }),
+  });
+  assert.equal((await mint(21)).status, 401);
+  const oversized = await mint(22, access_token);
+  assert.equal(oversized.status, 413);
+  assert.deepEqual(await oversized.json(), { error: "attachment_too_large" });
+  const minted = await mint(21, access_token);
+  assert.equal(minted.status, 200);
+  assert.equal(minted.headers.get("cache-control"), "no-store");
+  const { url, expires_at } = await minted.json();
+  const link = new URL(url);
+  const key = link.searchParams.get("key");
+  assert.equal(link.origin, origin);
+  assert.match(link.pathname, /^\/a\/[0-9a-f-]{36}$/);
+  assert.match(key, /^[A-Za-z0-9_-]{43}$/);
+  const ttl = expires_at - Math.floor(Date.now() / 1000);
+  const ninetyDays = 90 * 24 * 60 * 60;
+  assert.ok(ttl <= ninetyDays && ttl >= ninetyDays - 10);
+  const metadata = await store.getTransient("attachment-link", link.pathname.slice(3));
+  assert.equal(metadata.keyHash, createHash("sha256").update(key).digest("hex"));
+  assert.doesNotMatch(JSON.stringify(metadata), new RegExp(key));
+  assert.deepEqual(macRequests.map(({ bytes }) => JSON.parse(bytes)), [
+    { attachment_id: 22, variant: "inspect" },
+    { attachment_id: 21, variant: "inspect" },
+  ]);
+
+  await drainActivity();
+  const download = browser(await anotherRelay());
+  const wrong = new URL(url);
+  wrong.searchParams.set("key", key[0] === "a" ? `b${key.slice(1)}` : `a${key.slice(1)}`);
+  assert.equal((await download(wrong)).status, 404);
+  assert.equal((await download(`${url}&key=${key}`)).status, 404);
+  assert.equal(macRequests.length, 2);
+  const headers = { range: "bytes=4999999999-" };
+  const response = await download(url, { headers });
+  assert.equal(response.status, 206);
+  assert.equal(response.headers.get("content-range"), "bytes 4999999999-4999999999/5000000000");
+  assert.equal(response.headers.get("accept-ranges"), "bytes");
+  assert.equal(response.headers.get("referrer-policy"), "no-referrer");
+  assert.equal(response.headers.get("cache-control"), "no-store");
+  assert.match(response.headers.get("content-disposition"), /^attachment;/);
+  assert.equal(await response.text(), "f");
+  assert.deepEqual(macRequests[2], {
+    name: "first", authorization: `Bearer ${backends[0].token}`,
+    bytes: JSON.stringify({ attachment_id: 21, variant: "original", reference: syntheticReference }),
+    range: headers.range,
+  });
+  const unsatisfied = await download(url, { headers: { range: "bytes=5000000000-" } });
+  assert.equal(unsatisfied.status, 416);
+  assert.equal(unsatisfied.headers.get("content-range"), "bytes */5000000000");
+  const small = await (await mint(23, access_token)).json();
+  const original = await download(small.url);
+  assert.equal(original.status, 200);
+  assert.equal(original.headers.get("content-type"), "application/pdf");
+  assert.equal(await original.text(), "first synthetic download");
+
+  await store.saveUser({ email: "first@example.test", enabled: true,
+    backendUrl: backends[1].url, backendToken: backends[1].token });
+  assert.equal((await download(url, { headers })).status, 404);
+  assert.equal(macRequests.length, 6);
+  assert.ok(logs.some(entry => entry.event === "attachment_download" && entry.accountId && entry.result === "ok"));
+  assert.doesNotMatch(JSON.stringify(logs), new RegExp(`${key}|fixture\\.mp4|synthetic-backend-token|attachment_id`));
   await drainActivity();
 });
 

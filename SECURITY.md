@@ -37,7 +37,7 @@ The semantic index keeps vectors, source references, and refresh progress in a s
 
 Tools return attachment metadata from the Messages database. In full mode that metadata can include the ID, basename, MIME type, and byte count. Redacted results omit filenames and paths.
 
-The private HTTP service also supports an authenticated attachment request in full privacy mode with the live database. The server resolves the attachment ID in Messages, confines file access to the Mac’s Messages attachment directory, and streams files below 50 MB. The relay uses the requesting account’s assigned Mac and streams the response without storing it.
+The private HTTP service also supports authenticated attachment requests in full privacy mode with the live database. The server resolves the attachment ID in Messages, confines file access to the Mac’s Messages attachment directory, and streams files below 150 MB or originals up to 5 GB over the private download endpoint. Anyone with a valid 90-day link can download the file. Disabling the account, changing its Mac assignment or bearer token, or revoking its OAuth grant invalidates the link early. The relay stores the file reference and a hash of the link key in encrypted database state and streams bytes without storing a copy.
 
 ## Untrusted content
 

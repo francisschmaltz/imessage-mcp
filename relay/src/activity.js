@@ -8,9 +8,15 @@ const macRequestResults = new Set([
   "request_too_large", "request_timeout", "upstream_auth_failed", "upstream_error",
   "upstream_invalid_response", "upstream_response_too_large", "upstream_unavailable", "upstream_timeout",
 ]);
+const attachmentResults = new Set([
+  ...macRequestResults, "invalid_attachment_request", "attachment_too_large", "attachment_range_unsatisfiable",
+  "attachment_link_revoked",
+]);
 const results = new Map([
   ["mcp_request", macRequestResults],
-  ["attachment_request", new Set([...macRequestResults, "invalid_attachment_request", "attachment_too_large"])],
+  ["attachment_request", attachmentResults],
+  ["attachment_link", attachmentResults],
+  ["attachment_download", attachmentResults],
   ["mcp_sign_in", new Set(["ok", "denied"])],
   ["admin_sign_in", new Set(["ok", "denied"])],
   ["duo_sign_in", new Set(["failed"])],
@@ -22,7 +28,7 @@ const accountIdPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3
 
 function activityEntry({ event, result, warning, status, durationMs, accountId }) {
   if (!results.get(event)?.has(result)) return undefined;
-  const request = event === "mcp_request" || event === "attachment_request";
+  const request = event === "mcp_request" || results.get(event) === attachmentResults;
   const hasAccountId = typeof accountId === "string" && accountId.length === 36 && accountIdPattern.test(accountId);
   return {
     time: new Date(),

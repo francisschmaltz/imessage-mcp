@@ -7,7 +7,7 @@ imessage-mcp is open source software that runs entirely on your Mac. It has no a
 ## What it reads
 
 - **Messages history** in the Messages database on your Mac, read-only. The server uses message text, timestamps, handles (phone numbers and email addresses), conversation names, reactions, receipts, and attachment metadata for its tools. The search indexes can also read history in the background to prepare for searches.
-- **Requested attachment files** when the private HTTP service is used with full privacy and the live Messages database. The relay streams them without storing a copy.
+- **Requested attachment files** when the private HTTP service is used with full privacy and the live Messages database. The relay streams them without storing a copy. When it issues a download link, the encrypted relay database holds the file reference and a hash of the link key. The link expires after 90 days and the relay prunes expired records.
 - **Contact names** from the database Contacts.app keeps on your Mac, when contact names are on (`--contacts live`, the default). They are used only to put names on handles and are never modified.
 
 macOS Full Disk Access, granted by you to the app that runs the server, gates all of it. The server cannot grant itself access.

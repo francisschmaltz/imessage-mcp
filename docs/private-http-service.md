@@ -74,7 +74,9 @@ bearer_token_env_var = "IMESSAGE_MCP_BEARER"
 
 ## Attachment downloads
 
-The relay uses the same Mac address and bearer token to request files from the private attachment endpoint. The Mac reads files that Messages has already downloaded and can return originals under 50 MB and JPEG previews. Send an authenticated `POST /mcp/attachment` with a JSON body containing the `attachment_id` from a Messages result and a `variant` of `original` or `preview`.
+The relay uses the same Mac address and bearer token to request files from the private attachment endpoint. The Mac reads files that Messages has already downloaded and can return originals under 150 MB and JPEG previews. Send an authenticated `POST /mcp/attachment` with a JSON body containing the `attachment_id` from a Messages result and a `variant` of `original` or `preview`.
+
+For relay download links, the Mac also serves the original up to 5 GB through authenticated `POST /mcp/attachment/stream`. Send the attachment ID with `variant` set to `inspect` to get the exact local file size and a reference. Set `variant` to `original` and pass back the reference to stream that file. A single byte range allows the client to resume a download.
 
 ## Stop or uninstall
 

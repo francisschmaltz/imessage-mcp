@@ -218,6 +218,100 @@ test("retains an omitted token only at the same URL and revokes OAuth state when
   assert.equal(await store.bindIdentity(LOGIN), undefined);
 });
 
+test("binds attachment downloads to the current account, backend and OAuth grant across stores", databaseTest, async (t) => {
+  const { newPool } = await testDatabase(t);
+  const key = randomBytes(32);
+  const original = await openStore(newPool(), key);
+  const replacement = await openStore(newPool(), key);
+  t.after(() => Promise.all([original.close(), replacement.close()]));
+  await linkUser(original);
+  await linkUser(original, { email: OTHER });
+  const account = await original.bindIdentity(LOGIN);
+  const other = await original.bindIdentity({ ...LOGIN, email: OTHER, subject: "other-user" });
+  const grant = original.adapter("Grant");
+  const access = original.adapter("AccessToken");
+  const grantId = "attachment-grant";
+  const payload = { grantId, accountId: account.id };
+  const route = { url: BACKEND_URL, token: BACKEND_TOKEN };
+
+  assert.equal(await original.findBackend(account.id, undefined, undefined, { attachmentLink: true }), undefined);
+  await grant.upsert(grantId, { accountId: account.id }, 60);
+  await access.upsert("first-access", payload, 60);
+  const { attachmentBinding: firstBinding } = await original.findBackend(
+    account.id, "first-access", undefined, { attachmentLink: true },
+  );
+  assert.equal(await original.putAttachmentLink("synthetic-link", {
+    accountId: account.id, binding: firstBinding,
+  }, 60), true);
+  const { binding } = await replacement.getTransient("attachment-link", "synthetic-link");
+  assert.deepEqual(await replacement.findAttachmentBackend(account.id, binding), route);
+  assert.equal(await replacement.findAttachmentBackend(other.id, binding), undefined);
+  assert.equal(await replacement.findAttachmentBackend(account.id, { ...binding, generation: null }), undefined);
+
+  await access.upsert("first-access", payload, -1);
+  assert.equal(await replacement.findBackend(account.id, "first-access"), undefined);
+  assert.deepEqual(await replacement.findAttachmentBackend(account.id, binding), route);
+  await access.upsert("renewed-access", payload, 60);
+  assert.deepEqual((await replacement.findBackend(
+    account.id, "renewed-access", undefined, { attachmentLink: true },
+  )).attachmentBinding, firstBinding);
+
+  await access.revokeByGrantId(grantId);
+  assert.ok(await grant.find(grantId));
+  assert.equal(await replacement.findAttachmentBackend(account.id, binding), undefined);
+  await access.upsert("next-access", payload, 60);
+  const { attachmentBinding: nextBinding } = await replacement.findBackend(
+    account.id, "next-access", undefined, { attachmentLink: true },
+  );
+  assert.deepEqual(await replacement.findAttachmentBackend(account.id, nextBinding), route);
+
+  await linkUser(original, { backendToken: "" });
+  assert.deepEqual(await replacement.findAttachmentBackend(account.id, nextBinding), route);
+  await linkUser(original, { backendToken: "rotated-synthetic-token" });
+  assert.equal(await replacement.findAttachmentBackend(account.id, nextBinding), undefined);
+  const { attachmentBinding: rotatedBinding } = await replacement.findBackend(
+    account.id, "next-access", undefined, { attachmentLink: true },
+  );
+  await linkUser(original, { enabled: false, backendToken: "" });
+  await linkUser(original, { backendToken: "" });
+  await grant.upsert(grantId, { accountId: account.id }, 60);
+  assert.equal(await replacement.findAttachmentBackend(account.id, rotatedBinding), undefined);
+});
+
+test("keeps issued downloads usable after OAuth grant expiry and preserves revocation", databaseTest, async (t) => {
+  const { newPool } = await testDatabase(t);
+  const pool = newPool();
+  const store = await openStore(pool, randomBytes(32));
+  t.after(() => store.close());
+  await linkUser(store);
+  const { id: accountId } = await store.bindIdentity(LOGIN);
+  const grant = store.adapter("Grant");
+  const access = store.adapter("AccessToken");
+  const grantId = "synthetic-attachment-grant";
+  await grant.upsert(grantId, { accountId }, 60);
+  await access.upsert("synthetic-access", { accountId, grantId }, 60);
+  const { attachmentBinding: binding } = await store.findBackend(
+    accountId, "synthetic-access", undefined, { attachmentLink: true },
+  );
+  const link = { accountId, binding };
+  assert.equal(await store.putAttachmentLink("issued-link", link, 90 * 24 * 60 * 60), true);
+
+  await pool.query("UPDATE relay_oauth_records SET expires_at = clock_timestamp() WHERE model = 'Grant' AND id = $1", [binding.grant]);
+  await store.prune();
+  assert.deepEqual(await store.getTransient("attachment-link", "issued-link"), link);
+  assert.deepEqual(await store.findAttachmentBackend(accountId, binding), { url: BACKEND_URL, token: BACKEND_TOKEN });
+  assert.equal(await grant.find(grantId), undefined);
+  assert.equal(await store.findBackend(accountId, "synthetic-access"), undefined);
+  assert.equal(await store.putAttachmentLink("denied-link", link, 60), false);
+  assert.equal(await store.getTransient("attachment-link", "denied-link"), undefined);
+
+  await access.revokeByGrantId(grantId);
+  assert.equal(await store.findAttachmentBackend(accountId, binding), undefined);
+  await store.prune();
+  const { rowCount } = await pool.query("SELECT 1 FROM relay_oauth_records WHERE model = 'Grant' AND id = $1", [binding.grant]);
+  assert.equal(rowCount, 0);
+});
+
 test("looks up, consumes, expires and revokes opaque OAuth records", databaseTest, async (t) => {
   const store = await storeFor(t);
   const access = store.adapter("AccessToken");

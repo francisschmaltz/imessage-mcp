@@ -1,10 +1,13 @@
 import { randomBytes } from "node:crypto";
 import { createServer } from "node:http";
 import { adminPage, verifyAdminForm } from "./admin.js";
+import { findAttachmentLink, issueAttachmentLink } from "./attachment-links.js";
 import { backendUrlFailure } from "./config.js";
 import { duoFailure } from "./duo.js";
 import { createOAuth, INTERACTION_PATH, MCP_METADATA, MCP_SCOPE } from "./oauth.js";
-import { ATTACHMENT_PATH, proxyAttachment, proxyMcp } from "./proxy.js";
+import {
+  ATTACHMENT_LINK_PATH, ATTACHMENT_PATH, proxyAttachment, proxyAttachmentDownload, proxyAttachmentLink, proxyMcp,
+} from "./proxy.js";
 import { knownPostgresFailure } from "./startup-diagnostics.js";
 
 export const DUO_CALLBACK = "/oauth/duo/callback";
@@ -255,7 +258,9 @@ export function createRelay({ config, store, duo, checkHost, log = () => {} }) {
     respond(res, 200, "Signed out.");
   }
 
-  async function forwardMacRequest(req, res, attachment = false) {
+  async function forwardMacRequest(req, res, path) {
+    const attachment = path !== "/mcp";
+    const link = path === ATTACHMENT_LINK_PATH;
     const started = performance.now();
     let result = "internal_error";
     let accountId;
@@ -284,7 +289,7 @@ export function createRelay({ config, store, duo, checkHost, log = () => {} }) {
       accountId = token.accountId;
       operation = "load the user’s Mac backend and verify its OAuth grant";
       let denialCode = "account_backend_missing";
-      const backend = await store.findBackend(accountId, bearer, code => { denialCode = code; });
+      const backend = await store.findBackend(accountId, bearer, code => { denialCode = code; }, { attachmentLink: link });
       if (!backend) {
         result = "backend_unassigned";
         diagnostic = { code: denialCode, reason: identityReasons[denialCode] };
@@ -299,18 +304,83 @@ export function createRelay({ config, store, duo, checkHost, log = () => {} }) {
         respond(res, 502, { error: result }, { connection: "close" });
         return;
       }
-      operation = attachment ? "stream the attachment from the assigned Mac" : "forward the MCP request to the assigned Mac";
-      const forward = attachment ? proxyAttachment : proxyMcp;
-      result = await forward(req, res, backend, code => { warning = code; }, details => { diagnostic = details; });
+      const warn = code => { warning = code; };
+      const diagnose = details => { diagnostic = details; };
+      if (link) {
+        operation = "check the attachment on the assigned Mac";
+        result = await proxyAttachmentLink(req, res, backend, warn, diagnose, async (attachmentId, reference) => {
+          operation = "save the attachment download link";
+          if (res.destroyed) return "client_disconnected";
+          const download = await issueAttachmentLink(store, origin, accountId, attachmentId, reference, backend.attachmentBinding);
+          if (!download) {
+            const code = "mcp_grant_inactive";
+            diagnostic = { code, reason: identityReasons[code] };
+            respond(res, 401, { error: "unauthorized" }, { "www-authenticate": challenge, connection: "close" });
+            return "unauthorized";
+          }
+          respond(res, 200, download);
+          return "ok";
+        });
+      } else {
+        operation = attachment ? "stream the attachment from the assigned Mac" : "forward the MCP request to the assigned Mac";
+        const forward = attachment ? proxyAttachment : proxyMcp;
+        result = await forward(req, res, backend, warn, diagnose);
+      }
     } catch (error) {
       diagnostic = requestFailure(error, operation);
       respondToFailure(res);
     } finally {
       log({
-        event: attachment ? "attachment_request" : "mcp_request", result, accountId, warning,
+        event: link ? "attachment_link" : attachment ? "attachment_request" : "mcp_request",
+        result, accountId, warning,
         status: result === "internal_error" ? 500 : res.statusCode,
         durationMs: Math.round(performance.now() - started), ...diagnostic,
       });
+    }
+  }
+
+  async function downloadAttachment(req, res, url) {
+    const started = performance.now();
+    if (req.method !== "GET") {
+      respond(res, 405, { error: "method_not_allowed" }, { allow: "GET", connection: "close" });
+      return;
+    }
+    const link = await findAttachmentLink(store, url);
+    if (!link) {
+      respond(res, 404, "This attachment link is invalid or expired.");
+      return;
+    }
+    const { accountId, attachmentId, reference, binding } = link;
+    let result = "internal_error";
+    let diagnostic;
+    let warning;
+    let operation = "verify access to the assigned Mac for the attachment download";
+    try {
+      const backend = await store.findAttachmentBackend(accountId, binding);
+      if (!backend) {
+        result = "attachment_link_revoked";
+        diagnostic = { code: "attachment_link_revoked",
+          reason: "The relay account, Mac assignment, or OAuth grant for the download link is no longer active." };
+        respond(res, 404, "This attachment link is invalid or expired.");
+        return;
+      }
+      try {
+        config.validateBackendUrl(backend.url);
+      } catch (error) {
+        result = "backend_url_denied";
+        diagnostic = backendUrlFailure(error);
+        respond(res, 502, { error: result });
+        return;
+      }
+      operation = "stream the original attachment from the assigned Mac";
+      result = await proxyAttachmentDownload(req, res, backend, attachmentId, reference,
+        code => { warning = code; }, details => { diagnostic = details; });
+    } catch (error) {
+      diagnostic = requestFailure(error, operation);
+      respondToFailure(res);
+    } finally {
+      log({ event: "attachment_download", result, accountId, warning, status: res.statusCode,
+        durationMs: Math.round(performance.now() - started), ...diagnostic });
     }
   }
 
@@ -349,7 +419,11 @@ export function createRelay({ config, store, duo, checkHost, log = () => {} }) {
     res.setHeader("cache-control", "no-store");
 
     const path = url.pathname;
-    if (path === "/mcp" || path === ATTACHMENT_PATH) return forwardMacRequest(req, res, path === ATTACHMENT_PATH);
+    if (path === "/mcp" || path === ATTACHMENT_PATH || path === ATTACHMENT_LINK_PATH) return forwardMacRequest(req, res, path);
+    if (path.startsWith("/a/")) {
+      request.operation = "look up the attachment download link";
+      return downloadAttachment(req, res, url);
+    }
     if (path === "/admin" || path === "/admin/logout") {
       request.operation = path === "/admin" ? "load the relay admin session or page" : "end the relay admin session";
       return admin(req, res, path);

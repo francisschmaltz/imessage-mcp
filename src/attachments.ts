@@ -8,7 +8,7 @@
 // unsupported types come back as metadata only.
 
 import { execFile } from "node:child_process";
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { constants, createWriteStream } from "node:fs";
 import {
   chmod, lstat, mkdir, mkdtemp, open, readdir, readFile, realpath, rm, stat, type FileHandle,
@@ -31,7 +31,8 @@ export const ATTACHMENT_LIMITS = {
 
 const TEMP_PREFIX = "att-";
 const TEMP_SWEEP_MAX_AGE_MS = 60 * 60 * 1000; // one hour
-export const ATTACHMENT_DOWNLOAD_LIMIT = 50_000_000;
+export const ATTACHMENT_DOWNLOAD_LIMIT = 150_000_000;
+const ATTACHMENT_STREAM_LIMIT = 5_000_000_000;
 const ATTACHMENT_PREVIEW_LIMIT = 4 * 1024 * 1024;
 // Darwin's O_NOFOLLOW_ANY from sys/fcntl.h also rejects symlinks in parent directories.
 const NO_FOLLOW = process.platform === "darwin" ? 0x20000000 : constants.O_NOFOLLOW;
@@ -91,13 +92,24 @@ const DOWNLOAD_MIME_TYPES = new Set(DOWNLOAD_MIME_BY_EXTENSION.values());
 
 type AttachmentMetadata = Extract<AttachmentContent, { kind: "metadata" }>;
 
-export type AttachmentDownload = AttachmentMetadata | {
+interface AttachmentRange {
+  start: number;
+  end: number;
+  size: number;
+}
+
+type AttachmentFile = {
   kind: "download";
   body: Buffer | Readable;
   length: number;
   filename: string;
   mimeType: string;
+  range?: AttachmentRange;
 };
+
+export type AttachmentDownload = AttachmentMetadata | AttachmentFile
+  | { kind: "inspection"; size: number; reference: string }
+  | { kind: "range_unsatisfiable"; size: number };
 
 // text/* subtypes that are really structured metadata, not prose to read back.
 const TEXT_METADATA_MIME = new Set(["text/vcard", "text/x-vlocation"]);
@@ -409,8 +421,8 @@ async function resolveAttachmentPath(
 
 export async function openAttachmentDownload(
   record: AttachmentRecord,
-  variant: "original" | "preview",
-  options: ReadAttachmentOptions = {},
+  variant: "original" | "preview" | "stream" | "inspect",
+  options: ReadAttachmentOptions & { range?: string; reference?: string } = {},
 ): Promise<AttachmentDownload> {
   const resolved = await resolveAttachmentPath(record, options);
   if (resolved.kind === "metadata") return resolved;
@@ -424,7 +436,15 @@ export async function openAttachmentDownload(
   try {
     const info = await handle.stat();
     if (!info.isFile()) return metadata("unreadable");
-    if (info.size >= ATTACHMENT_DOWNLOAD_LIMIT) return metadata("too_large");
+    if (variant === "stream" || variant === "inspect") {
+      const identity = JSON.stringify([resolved.file, info.dev, info.ino, info.size, info.mtimeMs]);
+      const reference = createHash("sha256").update(identity).digest("base64url");
+      if (variant === "stream" && reference !== options.reference) return metadata("unreadable");
+      if (info.size > ATTACHMENT_STREAM_LIMIT) return metadata("too_large");
+      if (variant === "inspect") return { kind: "inspection", size: info.size, reference };
+    } else if (info.size >= ATTACHMENT_DOWNLOAD_LIMIT) {
+      return metadata("too_large");
+    }
     const shown = record.transfer_name || record.filename || resolved.file;
     const name = path.posix.basename(shown.replaceAll("\\", "/")).replace(/\p{Cc}/gu, "").trim();
     const fallback = path.basename(resolved.file).replace(/\p{Cc}/gu, "").trim();
@@ -434,14 +454,28 @@ export async function openAttachmentDownload(
       if (!isImage(mimeType, record.uti) || !info.size) return metadata("unsupported_type");
       return await previewDownload(handle, info.size, filename, options);
     }
-    const body = info.size ? handle.createReadStream({ start: 0, end: info.size - 1, autoClose: true }) : Buffer.alloc(0);
-    streaming = info.size !== 0;
-    return { kind: "download", body, length: info.size, filename, mimeType };
+    const range = variant === "stream" && options.range !== undefined ? attachmentRange(options.range, info.size) : undefined;
+    if (range === null) return { kind: "range_unsatisfiable", size: info.size };
+    const start = range?.start ?? 0;
+    const end = range?.end ?? info.size - 1;
+    const length = end - start + 1;
+    const body = length ? handle.createReadStream({ start, end, autoClose: true }) : Buffer.alloc(0);
+    streaming = length !== 0;
+    return { kind: "download", body, length, filename, mimeType, range };
   } catch {
     return metadata("unreadable");
   } finally {
     if (!streaming) await handle.close();
   }
+}
+
+function attachmentRange(header: string, size: number): AttachmentRange | null {
+  const match = /^bytes=(\d*)-(\d*)$/iu.exec(header);
+  if (!match || (!match[1] && !match[2]) || size === 0) return null;
+  const start = match[1] ? Number(match[1]) : Math.max(size - Number(match[2]), 0);
+  const end = match[1] && match[2] ? Math.min(Number(match[2]), size - 1) : size - 1;
+  if (start >= size || end < start) return null;
+  return { start, end, size };
 }
 
 function downloadMime(record: AttachmentRecord, filename: string, resolved: string): string {
@@ -457,7 +491,7 @@ async function previewDownload(
   size: number,
   filename: string,
   options: ReadAttachmentOptions,
-): Promise<AttachmentDownload> {
+): Promise<AttachmentMetadata | AttachmentFile> {
   const tempRoot = options.tempRoot ?? path.join(cacheDirectory(), "tmp");
   await ensureSecureTempRoot(tempRoot);
   const directory = await mkdtemp(path.join(tempRoot, TEMP_PREFIX));
