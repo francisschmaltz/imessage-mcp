@@ -23,7 +23,7 @@ async function listen(t, server) {
   return `http://127.0.0.1:${server.address().port}`;
 }
 
-function browser(endpoint) {
+function browser(endpoint, defaultHeaders = {}) {
   const cookies = new Map();
   return async (url, options = {}) => {
     const { pathname, search } = new URL(url, origin);
@@ -35,6 +35,7 @@ function browser(endpoint) {
         headers: {
           host: new URL(origin).host,
           cookie: requestCookies.map(item => item.same).join("; "),
+          ...defaultHeaders,
           ...options.headers,
         },
       }, async response => {
@@ -194,7 +195,22 @@ function callMcp(client, token) {
 
 test("one Open WebUI client gets isolated grants with shared state, refresh and revocation", databaseTest, async t => {
   const { store, endpoint, backends, macRequests, logs, anotherRelay, drainActivity } = await start(t);
-  const client = browser(endpoint);
+  const forwarded = {
+    host: "imessage-relay:3000",
+    forwarded: "host=forged.example.test;proto=http",
+    "x-forwarded-host": "forged.example.test",
+    "x-forwarded-port": "8080",
+    "x-forwarded-proto": "http",
+  };
+  const client = browser(endpoint, forwarded);
+  const rejectedHost = await client("/.well-known/oauth-authorization-server", { headers: {
+    host: "forged.example.test", "x-forwarded-host": new URL(origin).host,
+  } });
+  assert.equal(rejectedHost.status, 400);
+  assert.deepEqual(await rejectedHost.json(), { error: "invalid_host" });
+  assert.equal((await client("/.well-known/oauth-authorization-server", { headers: {
+    host: `${new URL(origin).host}:443`,
+  } })).status, 200);
   const res = await callMcp(client);
   assert.equal(res.status, 401);
   assert.match(res.headers.get("www-authenticate"), /oauth-protected-resource\/mcp/);
@@ -203,14 +219,16 @@ test("one Open WebUI client gets isolated grants with shared state, refresh and 
   assert.deepEqual(meta.authorization_servers, [origin]);
   assert.equal(meta.resource, resource);
   const discovery = await (await client("/.well-known/oauth-authorization-server")).json();
+  assert.equal(discovery.issuer, origin);
   assert.equal(discovery.authorization_endpoint, `${origin}/authorize`);
+  assert.equal(discovery.token_endpoint, `${origin}/token`);
   assert.deepEqual(discovery.token_endpoint_auth_methods_supported, ["client_secret_post"]);
 
   // Use the same browser to test that a second Open WebUI Connect goes back to Duo.
   const firstGrant = await connect(client, "first");
   const first = await exchange(client, firstGrant);
   const second = await exchange(client, await connect(client, "second", { discoveryParams: false }));
-  const replacement = browser(await anotherRelay());
+  const replacement = browser(await anotherRelay(), { ...forwarded, host: "imessage-relay" });
   for (const [name, token] of [["first", first.access_token], ["second", second.access_token]]) {
     const result = await callMcp(replacement, token);
     assert.equal(result.status, 200, await result.clone().text());

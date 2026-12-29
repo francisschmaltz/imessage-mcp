@@ -14,6 +14,8 @@ const FLOW_TTL = 10 * 60;
 const ADMIN_TTL = 8 * 60 * 60;
 const randomId = () => randomBytes(32).toString("base64url");
 const opaque = /^[A-Za-z0-9_-]{20,128}$/;
+// The ingress can send the Nomad service name as the upstream Host.
+const nomadServiceAuthority = /^imessage-relay(?::([0-9]{1,5}))?$/;
 const identityReasons = {
   admin_not_allowed: "Duo verified the account, but its email is not listed in ADMIN_EMAILS.",
   account_not_invited: "Duo verified the account, but its email has not been added to the relay’s Users page.",
@@ -61,6 +63,16 @@ function respond(res, status, body, extraHeaders = {}) {
 
 function redirect(res, location) {
   respond(res, 303, "", { location });
+}
+
+function acceptsHost(header, publicUrl) {
+  const host = header?.toLowerCase() ?? "";
+  if (host === publicUrl.host || (!publicUrl.port && host === `${publicUrl.host}:443`)) return true;
+  const service = nomadServiceAuthority.exec(host);
+  if (!service) return false;
+  if (service[1] === undefined) return true;
+  const port = Number(service[1]);
+  return port >= 1 && port <= 65535;
 }
 
 function requestFailure(error, operation) {
@@ -302,9 +314,9 @@ export function createRelay({ config, store, duo, checkHost, log = () => {} }) {
       respond(res, 200, { ok: true });
       return;
     }
-    if (req.headers.host?.toLowerCase() !== config.publicUrl.host) {
+    if (!acceptsHost(req.headers.host, config.publicUrl)) {
       log({ event: "relay_request", result: "request_error", code: "relay_host_header_mismatch", status: 400,
-        reason: "The request Host header did not match PUBLIC_BASE_URL. Configure the ingress to preserve the relay’s original Host header." });
+        reason: "The request Host header must match the host in PUBLIC_BASE_URL or the Nomad service name imessage-relay." });
       respond(res, 400, { error: "invalid_host" }, { connection: "close" });
       return;
     }
@@ -315,8 +327,8 @@ export function createRelay({ config, store, duo, checkHost, log = () => {} }) {
       respond(res, 400, { error: "invalid_url" }, { connection: "close" });
       return;
     }
-    // The relay accepts a single configured origin behind its TLS ingress.
-    // Keep client-provided proxy headers out of the OAuth provider's URL construction.
+    // Keep OAuth URLs on the public origin even when the ingress uses the internal service name.
+    req.headers.host = config.publicUrl.host;
     delete req.headers.forwarded;
     delete req.headers["x-forwarded-host"];
     delete req.headers["x-forwarded-port"];

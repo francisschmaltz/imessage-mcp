@@ -4,7 +4,7 @@ The [publish workflow](../../.github/workflows/relay-container.yml) builds and p
 
 GHCR creates a new package as private. After the first publish, set the package visibility to **Public** for anonymous pulls from Nomad. [GitHub package visibility docs](https://docs.github.com/en/packages/learn-github-packages/configuring-a-packages-access-control-and-visibility#configuring-visibility-of-packages-for-your-personal-account)
 
-Set `public_hostname` and `PUBLIC_BASE_URL` directly in the job. Use the same hostname in both and include `https://` in `PUBLIC_BASE_URL`. Use the existing private ingress reachable by Open WebUI and the users' browsers, preserve the original Host header, and restrict the allocation port to trusted clients. Keep ingress logs free of query strings, authorization headers, cookies, and request and response bodies.
+Set `public_hostname` and `PUBLIC_BASE_URL` directly in the job. Use the same hostname in both and include `https://` in `PUBLIC_BASE_URL`. The relay accepts the public Host and the Nomad service name `imessage-relay`. OAuth URLs always use `PUBLIC_BASE_URL`. Use the existing private ingress reachable by Open WebUI and the users' browsers and restrict the allocation port to trusted clients. Keep ingress logs free of query strings, authorization headers, cookies, and request and response bodies.
 
 Create a dedicated PostgreSQL database for the relay. Give its role permission to create tables and indexes in its schema. The relay initializes the schema on startup. Keep `STATE_ENCRYPTION_KEY` stable across allocations so they can read the encrypted database state.
 
