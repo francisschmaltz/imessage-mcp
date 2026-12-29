@@ -1,7 +1,8 @@
-import { backendConnectionProblem, backendDiagnostic, backendHttpProblem, requestBackend } from "./proxy.js";
+import { backendConnectionProblem, backendDiagnostic, backendHttpProblem, backendToolProblem, requestBackend } from "./proxy.js";
 
 const TIMEOUT_MS = 8_000;
 const MAX_RESPONSE_BYTES = 256 * 1024;
+const MAX_ERROR_BYTES = 16 * 1024;
 const PROTOCOL_VERSION = "2025-06-18";
 const REQUEST_ID = 1;
 const REQUEST_BODY = Buffer.from(JSON.stringify({
@@ -17,6 +18,11 @@ const semanticStates = new Set(["building", "ready", "unavailable"]);
 const contactsStates = new Set(["available", "unavailable"]);
 const updateStates = new Set(["current", "available", "unknown", "disabled"]);
 const problems = new Set(["DATABASE_UNAVAILABLE", "UNSUPPORTED_SCHEMA", "QUERY_BUDGET_EXCEEDED"]);
+const privateErrorFields = new Set([
+  "authorization", "proxyauthorization", "cookie", "setcookie", "token", "accesstoken", "apitoken", "backendtoken",
+  "bearertoken", "refreshtoken", "apikey", "secret", "clientsecret", "password", "privatekey",
+  "request", "requestbody", "requestheaders",
+]);
 const versionPattern = /^\d{1,6}\.\d{1,6}\.\d{1,6}(?:-(?:alpha|beta|rc|canary)(?:[.-]?\d{1,6})?)?$/;
 const MAX_INDEX_MB = 1_000_000_000;
 
@@ -40,11 +46,13 @@ function safeMegabytes(value) {
 export function sanitizeHostStatus(status) {
   const state = states.has(status?.state) ? status.state : "error";
   if (state !== "online") {
-    const { problem, httpStatus } = status ?? {};
+    const { problem, httpStatus, rpcCode } = status ?? {};
     return {
       state,
       ...((problems.has(problem) || backendDiagnostic(problem)) ? { problem } : {}),
       ...(Number.isInteger(httpStatus) && httpStatus >= 100 && httpStatus <= 599 ? { httpStatus } : {}),
+      ...(problem === "backend_mcp_protocol_error" && Number.isInteger(rpcCode) && rpcCode >= -32768 && rpcCode <= -32000
+        ? { rpcCode } : {}),
     };
   }
   const details = {
@@ -68,13 +76,28 @@ export function sanitizeHostStatus(status) {
   return Object.fromEntries(Object.entries(details).filter(([, value]) => value !== undefined));
 }
 
+export function sanitizeHostError(error, token) {
+  if (error == null) return undefined;
+  try {
+    const json = JSON.stringify(error, (key, value) =>
+      privateErrorFields.has(key.toLowerCase().replace(/[-_]/g, "")) ? "[redacted]" : value);
+    if (!json || Buffer.byteLength(json) > MAX_ERROR_BYTES) return undefined;
+    // The configured backend can echo its bearer token even in a message or object key.
+    if (!token) return JSON.parse(json);
+    return JSON.parse(json.replaceAll(JSON.stringify(token).slice(1, -1), "[redacted]"));
+  } catch {
+    return undefined;
+  }
+}
+
 function parseJson(raw) {
   try { return JSON.parse(raw); } catch { return undefined; }
 }
 
-async function readReply(response) {
+async function readReply(response, { jsonOnly = false } = {}) {
   const type = response.headers["content-type"]?.split(";", 1)[0].trim().toLowerCase();
-  if (type !== "application/json" && type !== "text/event-stream") {
+  const isJson = type === "application/json" || (jsonOnly && type?.endsWith("+json"));
+  if (!isJson && (jsonOnly || type !== "text/event-stream")) {
     response.destroy();
     return { problem: "backend_response_content_type" };
   }
@@ -90,7 +113,7 @@ async function readReply(response) {
     chunks.push(chunk);
   }
   const body = Buffer.concat(chunks, size).toString("utf8");
-  if (type === "application/json") {
+  if (isJson) {
     const reply = parseJson(body);
     return reply === undefined ? { problem: "backend_response_invalid_json" } : { reply };
   }
@@ -114,13 +137,17 @@ function statusFromReply(reply) {
   if (reply?.jsonrpc !== "2.0" || reply.id !== REQUEST_ID) {
     return { state: "error", problem: "backend_status_invalid" };
   }
-  if (reply.error) return { state: "error", problem: "backend_status_rejected" };
+  if (reply.error) return { state: "error", problem: "backend_mcp_protocol_error", rpcCode: reply.error.code, error: reply.error };
   const result = reply.result;
   const firstText = Array.isArray(result?.content) && result.content.find(part => part?.type === "text")?.text;
   const envelope = result?.structuredContent ?? (typeof firstText === "string" ? parseJson(firstText) : undefined);
   if (result?.isError || envelope?.error) {
     const problem = envelope?.error?.reason;
-    return { state: "error", problem: problems.has(problem) ? problem : "backend_status_rejected" };
+    return {
+      state: "error",
+      problem: problems.has(problem) ? problem : backendToolProblem(problem) ?? "backend_status_rejected",
+      error: envelope?.error ?? envelope ?? result?.content,
+    };
   }
   const data = envelope?.data;
   const index = data?.index_state;
@@ -146,6 +173,12 @@ function statusFromReply(reply) {
   return status.version || status.indexState ? status : { state: "error", problem: "backend_status_invalid" };
 }
 
+function completeProbe(status, httpStatus, token) {
+  const result = sanitizeHostStatus({ ...status, httpStatus });
+  const error = sanitizeHostError(status.error, token);
+  return error === undefined ? result : { ...result, error };
+}
+
 // The Mac's legacy HTTP endpoint is stateless and accepts one standalone tool call.
 export async function probeHostStatus({ url, token }, { signal, warn } = {}) {
   const timeout = AbortSignal.timeout(TIMEOUT_MS);
@@ -162,13 +195,13 @@ export async function probeHostStatus({ url, token }, { signal, warn } = {}) {
     }, REQUEST_BODY, deadline, warn);
     httpStatus = response.statusCode;
     if (httpStatus !== 200) {
-      response.destroy();
+      const { reply } = await readReply(response, { jsonOnly: true }).catch(() => ({}));
       const state = httpStatus === 401 || httpStatus === 403 ? "unauthorized" : "error";
-      return sanitizeHostStatus({ state, problem: backendHttpProblem(httpStatus), httpStatus });
+      return completeProbe({ state, problem: backendHttpProblem(httpStatus), error: reply }, httpStatus, token);
     }
     const { reply, problem } = await readReply(response);
     const status = problem ? { state: "error", problem } : statusFromReply(reply);
-    return sanitizeHostStatus({ ...status, httpStatus });
+    return completeProbe(status, httpStatus, token);
   } catch (error) {
     const problem = timeout.aborted ? "backend_response_timeout" : backendConnectionProblem(error);
     return sanitizeHostStatus({ state: "unreachable", problem, httpStatus });

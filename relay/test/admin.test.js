@@ -3,6 +3,7 @@ import { once } from 'node:events';
 import { createServer } from 'node:http';
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
+import { runInNewContext } from 'node:vm';
 import { adminPage, verifyAdminForm } from '../src/admin.js';
 
 const csrf = 'synthetic-session-csrf';
@@ -138,6 +139,82 @@ test('admin attachment links show expiry, ownership and available actions withou
   assert.match(later, /value="extend-attachment" disabled/);
   assert.match(later, /tab=attachments">First page/);
   assert.deepEqual(pages, [undefined, next]);
+});
+
+test('admin dates use the browser time zone on every tab and logs only show upstream codes', async t => {
+  const timestamp = new Date('2026-01-02T01:02:03.000Z');
+  const { endpoint } = await fixture(t, [{
+    email: 'admin@example.net', enabled: true, backendUrl,
+    hostStatus: { state: 'online', checkedAt: timestamp },
+  }], {
+    listActivity: () => [{
+      time: timestamp, email: 'admin@example.net', event: 'mcp_request', result: 'upstream_error',
+      status: 502, upstreamCode: 'backend_auth_rejected', upstreamStatus: 403,
+      reason: 'private upstream detail', error: { message: 'private upstream detail' },
+    }],
+    listAttachmentLinks: () => ({
+      links: [{ id: '1'.repeat(64), email: 'admin@example.net', attachmentId: 42, expiresAt: timestamp, active: false }],
+    }),
+  });
+  for (const [query, mode] of [['', 'host'], ['?tab=logs', 'activity'], ['?tab=attachments', 'expiry']]) {
+    const response = await fetch(endpoint + query);
+    const html = await response.text();
+    const [renderedTime] = html.matchAll(/<time datetime="([^"]+)" data-local-time="([^"]+)">/g);
+    assert.deepEqual(renderedTime.slice(1), [timestamp.toISOString(), mode]);
+    const script = html.match(/<script>([\s\S]*?)<\/script>/)[1];
+    const hash = createHash('sha256').update(script).digest('base64');
+    assert.ok(response.headers.get('content-security-policy').includes(`script-src 'sha256-${hash}'`));
+
+    const element = {
+      dateTime: renderedTime[1], dataset: { localTime: renderedTime[2] },
+      firstChild: { textContent: '' }, lastElementChild: { textContent: '' }, textContent: '',
+    };
+    runInNewContext(script, {
+      document: { querySelectorAll: () => [element] },
+      Intl: {
+        DateTimeFormat: function (_locale, options) {
+          assert.equal(options.timeZone, undefined);
+          return new Intl.DateTimeFormat('en-US', { ...options, timeZone: 'America/Los_Angeles' });
+        },
+      },
+    });
+    if (mode === 'activity') {
+      assert.match(element.firstChild.textContent, /5:02:03 PM PST/);
+      assert.match(element.lastElementChild.textContent, /Jan 1, 2026/);
+      assert.match(html, /Upstream backend_auth_rejected HTTP 403/);
+      assert.doesNotMatch(html, /private upstream detail|Time \(UTC\)/);
+    } else {
+      assert.match(element.textContent, /Jan 1.*5:02 PM PST/);
+    }
+  }
+});
+
+test('admin shows full status error JSON as escaped text and falls back to local diagnostics', async t => {
+  const checkedAt = new Date();
+  const { endpoint } = await fixture(t, [
+    {
+      email: 'first@example.net', enabled: true, backendUrl,
+      hostStatus: {
+        state: 'error', checkedAt, problem: 'backend_mcp_protocol_error', httpStatus: 200, rpcCode: -32603,
+        error: { code: -32603, message: '<script>unsafe()</script>', data: { detail: 'synthetic detail', steps: [1, 2] } },
+      },
+    },
+    {
+      email: 'second@example.net', enabled: true, backendUrl,
+      hostStatus: { state: 'unreachable', checkedAt, problem: 'backend_dns_not_found' },
+    },
+  ]);
+  const response = await fetch(endpoint);
+  const html = await response.text();
+  assert.equal(response.status, 200);
+  const blocks = [...html.matchAll(/<pre class="host-error"[^>]*>([\s\S]*?)<\/pre>/g)];
+  assert.equal(blocks.length, 2);
+  assert.match(blocks[0][1], /&quot;code&quot;: -32603/);
+  assert.match(blocks[0][1], /&lt;script&gt;unsafe\(\)&lt;\/script&gt;/);
+  assert.match(blocks[0][1], /&quot;detail&quot;: &quot;synthetic detail&quot;/);
+  assert.match(blocks[0][1], /&quot;steps&quot;: \[\s+1,\s+2\s+\]/);
+  assert.match(blocks[1][1], /&quot;problem&quot;: &quot;backend_dns_not_found&quot;/);
+  assert.doesNotMatch(html, /<script>unsafe\(\)<\/script>/);
 });
 
 test('attachment admin actions require a valid form and preserve safe redirects and errors', async t => {

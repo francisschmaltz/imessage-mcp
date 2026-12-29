@@ -3,7 +3,7 @@ import { errors } from "oidc-provider";
 import { ACTIVITY_LIMIT } from "./activity.js";
 import { ATTACHMENT_LINK_KIND, ATTACHMENT_LINK_TTL_SECONDS } from "./attachment-links.js";
 import { normalizeEmail } from "./config.js";
-import { sanitizeHostStatus } from "./host-status.js";
+import { sanitizeHostError, sanitizeHostStatus } from "./host-status.js";
 
 const NONCE_BYTES = 12;
 const TAG_BYTES = 16;
@@ -145,7 +145,10 @@ export async function openStore(pool, stateKey) {
           ADD COLUMN IF NOT EXISTS account_activity_id bigint,
           ADD COLUMN IF NOT EXISTS messages_returned integer,
           ADD COLUMN IF NOT EXISTS images_returned integer,
-          ADD COLUMN IF NOT EXISTS usage_activity_id bigint;
+          ADD COLUMN IF NOT EXISTS usage_activity_id bigint,
+          ADD COLUMN IF NOT EXISTS upstream_code text,
+          ADD COLUMN IF NOT EXISTS upstream_status integer,
+          ADD COLUMN IF NOT EXISTS upstream_activity_id bigint;
       `);
       await client.query(
         "INSERT INTO relay_metadata VALUES ('key_check', $1) ON CONFLICT DO NOTHING",
@@ -168,14 +171,23 @@ export async function openStore(pool, stateKey) {
 
   async function listUsers() {
     const { rows } = await pool.query(`
-      SELECT email, enabled, backend_url, backend_secret IS NOT NULL AS has_backend_token,
+      SELECT id, email, enabled, backend_url, backend_secret IS NOT NULL AS has_backend_token, host_status_attempt,
         CASE WHEN host_status_route = sha256(backend_secret) THEN host_status END AS host_status
       FROM relay_users ORDER BY email
     `);
-    return rows.map(({ email, enabled, backend_url, has_backend_token, host_status }) => ({
-      email, enabled, backendUrl: backend_url, hasBackendToken: has_backend_token,
-      ...(host_status ? { hostStatus: host_status } : {}),
-    }));
+    return rows.map(({ id, email, enabled, backend_url, has_backend_token, host_status, host_status_attempt }) => {
+      const user = { email, enabled, backendUrl: backend_url, hasBackendToken: has_backend_token };
+      if (!host_status) return user;
+      const { sealedError, ...hostStatus } = host_status;
+      if (typeof sealedError === "string") {
+        try {
+          hostStatus.error = unseal(Buffer.from(sealedError, "base64"), ["host_status_error", id, backend_url, String(host_status_attempt)]);
+        } catch {
+          // A damaged or mismatched detail should not prevent listing users.
+        }
+      }
+      return { ...user, hostStatus };
+    });
   }
 
   async function listHostChecks() {
@@ -198,7 +210,12 @@ export async function openStore(pool, stateKey) {
     };
   }
 
-  async function recordHostStatus({ id, url, route, attempt }, status) {
+  async function recordHostStatus({ id, url, route, attempt, token }, status) {
+    const summary = sanitizeHostStatus(status);
+    const error = summary.state === "online" ? undefined : sanitizeHostError(status?.error, token);
+    if (error !== undefined) {
+      summary.sealedError = seal(error, ["host_status_error", id, url, String(attempt)]).toString("base64");
+    }
     // The ciphertext changes when a route moves or credentials rotate. Only a newer check may replace it.
     const { rowCount } = await pool.query(`
       UPDATE relay_users SET
@@ -206,7 +223,7 @@ export async function openStore(pool, stateKey) {
         host_status_route = $2, host_status_attempt = $3
       WHERE id = $4 AND backend_url = $5 AND sha256(backend_secret) = $2
         AND (host_status_attempt IS NULL OR host_status_attempt < $3)
-    `, [sanitizeHostStatus(status), route, attempt, id, url]);
+    `, [summary, route, attempt, id, url]);
     return rowCount === 1;
   }
 
@@ -587,32 +604,38 @@ export async function openStore(pool, stateKey) {
     listUsers, listHostChecks, getHostCheck, recordHostStatus,
     saveUser, bindIdentity, findUser, findBackend, findAttachmentBackend, adapter, putTransient, putAttachmentLink,
     listAttachmentLinks, extendAttachmentLink, revokeAttachmentLink,
-    async appendActivity({ time, event, result, warning, status, durationMs, accountId, messagesReturned, imagesReturned }) {
+    async appendActivity({ time, event, result, warning, status, durationMs, accountId, messagesReturned, imagesReturned,
+      upstreamCode, upstreamStatus }) {
       // Reusing slots bounds the table across allocations. A delayed write can't replace a newer one.
       await pool.query(`
         WITH next_activity AS (SELECT nextval('relay_activity_id_seq') AS id)
         INSERT INTO relay_activity
           (slot, id, occurred_at, event, result, warning, status, duration_ms, account_id, account_activity_id,
-           messages_returned, images_returned, usage_activity_id)
+           messages_returned, images_returned, usage_activity_id, upstream_code, upstream_status, upstream_activity_id)
         SELECT activity.id % ${ACTIVITY_LIMIT}, activity.id, $1, $2, $3, $4, $5, $6, users.id,
-          CASE WHEN users.id IS NOT NULL THEN activity.id END, $8::integer, $9::integer, activity.id
+          CASE WHEN users.id IS NOT NULL THEN activity.id END, $8::integer, $9::integer, activity.id,
+          $10::text, $11::integer, activity.id
         FROM next_activity AS activity LEFT JOIN relay_users AS users ON users.id = $7
         ON CONFLICT (slot) DO UPDATE SET
           id = excluded.id, occurred_at = excluded.occurred_at, event = excluded.event,
           result = excluded.result, warning = excluded.warning, status = excluded.status,
           duration_ms = excluded.duration_ms, account_id = excluded.account_id,
           account_activity_id = excluded.account_activity_id, messages_returned = excluded.messages_returned,
-          images_returned = excluded.images_returned, usage_activity_id = excluded.usage_activity_id
+          images_returned = excluded.images_returned, usage_activity_id = excluded.usage_activity_id,
+          upstream_code = excluded.upstream_code, upstream_status = excluded.upstream_status,
+          upstream_activity_id = excluded.upstream_activity_id
         WHERE relay_activity.id < excluded.id
-      `, [time, event, result, warning, status, durationMs, accountId, messagesReturned, imagesReturned]);
+      `, [time, event, result, warning, status, durationMs, accountId, messagesReturned, imagesReturned, upstreamCode, upstreamStatus]);
     },
     async listActivity() {
-      // A writer from an older allocation can reuse a slot without updating its attribution or counts.
+      // An older allocation may reuse a slot without updating its attribution, counts, or upstream error.
       const { rows } = await pool.query(`
         SELECT activity.occurred_at AS time, activity.event, activity.result, activity.warning,
           activity.status, activity.duration_ms AS "durationMs", users.email,
           CASE WHEN activity.id = activity.usage_activity_id THEN activity.messages_returned END AS "messagesReturned",
-          CASE WHEN activity.id = activity.usage_activity_id THEN activity.images_returned END AS "imagesReturned"
+          CASE WHEN activity.id = activity.usage_activity_id THEN activity.images_returned END AS "imagesReturned",
+          CASE WHEN activity.id = activity.upstream_activity_id THEN activity.upstream_code END AS "upstreamCode",
+          CASE WHEN activity.id = activity.upstream_activity_id THEN activity.upstream_status END AS "upstreamStatus"
         FROM relay_activity AS activity LEFT JOIN relay_users AS users
           ON users.id = activity.account_id AND activity.id = activity.account_activity_id
         ORDER BY activity.occurred_at DESC, activity.id DESC LIMIT ${ACTIVITY_LIMIT}

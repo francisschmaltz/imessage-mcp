@@ -21,6 +21,9 @@ Set these items in a Nomad Variable at `nomad/jobs/imessage-relay` in the job's 
 | `OPEN_WEBUI_CLIENT_ID` | Client ID configured in Open WebUI |
 | `OPEN_WEBUI_CLIENT_SECRET` | Client secret of at least 32 bytes configured in Open WebUI |
 | `OPEN_WEBUI_REDIRECT_URI` | Exact Open WebUI callback URL |
+| `TRANSCRIPTION_URL` | Full OpenAI-compatible transcription endpoint |
+| `TRANSCRIPTION_MODEL` | Model name configured by the transcription provider |
+| `TRANSCRIPTION_TOKEN` | Transcription provider's token without the `Bearer` prefix |
 
 ```json
 {
@@ -35,7 +38,10 @@ Set these items in a Nomad Variable at `nomad/jobs/imessage-relay` in the job's 
     "DUO_CLIENT_SECRET": "REPLACE_ME",
     "OPEN_WEBUI_CLIENT_ID": "imessage-relay",
     "OPEN_WEBUI_CLIENT_SECRET": "REPLACE_WITH_AT_LEAST_32_RANDOM_BYTES",
-    "OPEN_WEBUI_REDIRECT_URI": "https://webui.example.net/oauth/clients/mcp:imessage-relay/callback"
+    "OPEN_WEBUI_REDIRECT_URI": "https://webui.example.net/oauth/clients/mcp:imessage-relay/callback",
+    "TRANSCRIPTION_URL": "https://transcription.example/v1/audio/transcriptions",
+    "TRANSCRIPTION_MODEL": "whisper-large-v3-turbo-asr-8bit",
+    "TRANSCRIPTION_TOKEN": "REPLACE_ME"
   }
 }
 ```
@@ -48,7 +54,7 @@ Enter each Mac's MCP URL and bearer token once on the relay's admin page. The re
 
 ## Audio transcription
 
-To enable transcription, add `TRANSCRIPTION_URL`, `TRANSCRIPTION_MODEL`, and `TRANSCRIPTION_TOKEN` to the same `nomad/jobs/imessage-relay` Variable. The job passes them to the relay through its private environment template. See the [relay transcription settings](../README.md#audio-transcription) for the values.
+This job template requires `TRANSCRIPTION_URL`, `TRANSCRIPTION_MODEL`, and `TRANSCRIPTION_TOKEN` in the same `nomad/jobs/imessage-relay` Variable before submission. The template passes them to the relay through its private environment. See the [relay transcription settings](../README.md#audio-transcription) for the values.
 
 ## Deploy
 

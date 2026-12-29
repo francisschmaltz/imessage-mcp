@@ -91,11 +91,12 @@ export async function requestTranscription(config, audio, mime, length, signal) 
     });
     if (!reply.ok || !complete || Number(reply.headers.get("content-length")) > MAX_PROVIDER_RESPONSE_BYTES) {
       await reply.body?.cancel();
-      return;
+      return reply.ok ? {} : { upstreamStatus: reply.status };
     }
-    return await readTranscript(reply);
+    return { text: await readTranscript(reply) };
   } catch {
     signal.throwIfAborted();
+    return {};
   }
 }
 

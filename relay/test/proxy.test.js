@@ -171,8 +171,31 @@ async function startTranscriptionProvider(t, handler) {
   return { url, token: TRANSCRIPTION_TOKEN, model: TRANSCRIPTION_MODEL };
 }
 
+function syntheticWave() {
+  const sampleRate = 16_000;
+  const numSamples = sampleRate;
+  const headerBytes = 44;
+  const dataBytes = numSamples * 2;
+  const file = Buffer.alloc(headerBytes + dataBytes);
+  file.write("RIFF");
+  file.writeUInt32LE(file.length - 8, 4);
+  file.write("WAVEfmt ", 8);
+  file.writeUInt32LE(16, 16); // format chunk length
+  file.writeUInt16LE(1, 20); // PCM
+  file.writeUInt16LE(1, 22); // mono
+  file.writeUInt32LE(sampleRate, 24);
+  file.writeUInt32LE(sampleRate * 2, 28);
+  file.writeUInt16LE(2, 32); // 2 bytes per frame
+  file.writeUInt16LE(16, 34); // bits per sample
+  file.write("data", 36);
+  file.writeUInt32LE(dataBytes, 40);
+  return file;
+}
+
 test("uploads authenticated Mac audio to the configured provider and returns only the transcript", async t => {
   const transcript = { text: "Synthetic voice note\nwith punctuation." };
+  const wave = syntheticWave();
+  const original = Buffer.from("synthetic original");
   let originalType = "audio/mpeg";
   const macVariants = [];
   const providerUploads = [];
@@ -188,7 +211,7 @@ test("uploads authenticated Mac audio to the configured provider and returns onl
     assert.equal(form.get("model"), TRANSCRIPTION_MODEL);
     assert.equal(form.get("response_format"), "json");
     const file = form.get("file");
-    providerUploads.push([file.name, file.type, await file.text()]);
+    providerUploads.push([file.name, file.type, Buffer.from(await file.arrayBuffer())]);
     res.writeHead(200, { ...JSON_HEADERS, "set-cookie": "provider=private" }).end(JSON.stringify({
       ...transcript, metadata: "private provider details",
     }));
@@ -203,8 +226,8 @@ test("uploads authenticated Mac audio to the configured provider and returns onl
     const { attachment_id, variant } = JSON.parse(Buffer.concat(chunks));
     assert.equal(attachment_id, 21);
     macVariants.push(variant);
-    if (variant === "audio-preview") sendTestAudio(res, "audio/wav", "synthetic WAV");
-    else sendTestAudio(res, originalType, "synthetic original");
+    if (variant === "audio-preview") sendTestAudio(res, "audio/wav", wave);
+    else sendTestAudio(res, originalType, original);
   }, undefined, proxyAttachment, transcription);
 
   for (const type of ["audio/mpeg", "audio/x-caf", "audio/aiff", "audio/amr"]) {
@@ -219,8 +242,8 @@ test("uploads authenticated Mac audio to the configured provider and returns onl
   }
   assert.deepEqual(macVariants, ["original", "original", "audio-preview", "original", "audio-preview", "original", "audio-preview"]);
   assert.deepEqual(providerUploads, [
-    ["audio.mp3", "audio/mpeg", "synthetic original"],
-    ...Array.from({ length: 3 }, () => ["audio.wav", "audio/wav", "synthetic WAV"]),
+    ["audio.mp3", "audio/mpeg", original],
+    ...Array.from({ length: 3 }, () => ["audio.wav", "audio/wav", wave]),
   ]);
   assert.deepEqual(codes, ["ok", "ok", "ok", "ok"]);
   assert.deepEqual(diagnostics, []);
@@ -291,6 +314,7 @@ test("rejects unsupported or oversized audio before uploading and sanitizes prov
   }
   assert.equal(providerCalls, failures.length);
   assert.equal(redirectCalls, 0);
+  assert.ok(diagnostics.some(({ code, upstreamStatus }) => code === "transcription_failed" && upstreamStatus === 401));
   assert.doesNotMatch(JSON.stringify(diagnostics), /private Mac error|private provider failure|private-redirect-target|synthetic-transcription-token/);
 });
 

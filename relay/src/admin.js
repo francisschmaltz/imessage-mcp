@@ -57,6 +57,30 @@ const attachmentTime = new Intl.DateTimeFormat('en-US', {
   year: 'numeric', month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit',
   hourCycle: 'h23', timeZone: 'UTC', timeZoneName: 'short',
 });
+const localTimesScript = `
+  (() => {
+    const day = { month: 'short', day: 'numeric' };
+    const clock = { hour: 'numeric', minute: '2-digit', timeZoneName: 'short' };
+    const format = {
+      host: new Intl.DateTimeFormat(undefined, { ...day, ...clock }),
+      expiry: new Intl.DateTimeFormat(undefined, { year: 'numeric', ...day, ...clock }),
+      activity: new Intl.DateTimeFormat(undefined, { ...clock, second: '2-digit' }),
+      activityDate: new Intl.DateTimeFormat(undefined, { year: 'numeric', ...day }),
+    };
+    for (const element of document.querySelectorAll('time[data-local-time]')) {
+      const mode = element.dataset.localTime;
+      const date = new Date(element.dateTime);
+      if (!Number.isFinite(date.getTime())) continue;
+      const label = format[mode].format(date);
+      if (mode === 'activity') {
+        element.firstChild.textContent = label;
+        element.lastElementChild.textContent = format.activityDate.format(date);
+      } else {
+        element.textContent = label;
+      }
+    }
+  })();
+`;
 const style = `
   :root {
     color-scheme: light dark;
@@ -155,6 +179,7 @@ const style = `
   .host-detail dt { color: var(--muted); }
   .host-detail dd { margin: 0; font-variant-numeric: tabular-nums; }
   .host-problem { color: var(--error); }
+  .host-error { margin: .5rem 0 0; max-height: 24rem; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; }
   .add-form, .edit-form { padding: 1rem; }
   .field + .field { margin-top: .875rem; }
   .field label { display: block; margin-bottom: .25rem; font-size: .8125rem; font-weight: 600; }
@@ -245,9 +270,10 @@ const style = `
   @media (pointer: coarse) { .field input, button { min-height: 2.75rem; } }
 `;
 const styleHash = createHash('sha256').update(style).digest('base64');
+const localTimesHash = createHash('sha256').update(localTimesScript).digest('base64');
 const privateHeaders = {
   'cache-control': 'no-store',
-  'content-security-policy': `default-src 'none'; style-src 'sha256-${styleHash}'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'`,
+  'content-security-policy': `default-src 'none'; style-src 'sha256-${styleHash}'; script-src 'sha256-${localTimesHash}'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'`,
   'referrer-policy': 'no-referrer',
   'x-content-type-options': 'nosniff',
 };
@@ -344,7 +370,7 @@ function hostSummary({ backendUrl, hostStatus }) {
   const { state, checkedAt } = hostStatus;
   const timestamp = new Date(checkedAt);
   return `<span class="host-status" data-state="${escapeHtml(state)}">${hostLabels[state] ?? 'Status error'}
-    <small><time datetime="${timestamp.toISOString()}">${hostCheckTime.format(timestamp)}</time></small>
+    <small><time datetime="${timestamp.toISOString()}" data-local-time="host">${hostCheckTime.format(timestamp)}</time></small>
   </span>`;
 }
 
@@ -353,8 +379,14 @@ function hostDetail(status) {
   if (status.state !== 'online') {
     const problem = Object.hasOwn(hostProblemLabels, status.problem) ? hostProblemLabels[status.problem]
       : backendDiagnostic(status.problem, status.httpStatus)?.reason;
-    const details = [problem, status.httpStatus && `HTTP ${status.httpStatus}`].filter(Boolean).join(' · ');
-    return details ? `<p class="host-detail host-problem">${escapeHtml(details)}</p>` : '';
+    const details = [problem, status.rpcCode && `JSON-RPC ${status.rpcCode}`, status.httpStatus && `HTTP ${status.httpStatus}`]
+      .filter(Boolean).join(' · ');
+    const error = status.error ?? {
+      state: status.state, problem: status.problem, httpStatus: status.httpStatus, rpcCode: status.rpcCode,
+    };
+    return `<div class="host-detail host-problem">${details ? `<p>${escapeHtml(details)}</p>` : ''}
+      <pre class="host-error" aria-label="Status check error JSON">${escapeHtml(JSON.stringify(error, null, 2))}</pre>
+    </div>`;
   }
   const {
     version, updateState, latestVersion, indexState, indexProgress, indexedMessages, totalMessages,
@@ -408,16 +440,18 @@ function renderUsers(res, csrf, users, { status, notice, saved, close } = {}) {
     </div>`, { status, close });
 }
 
-function activityRow({ time, email, event, result, status, durationMs, warning }) {
+function activityRow({ time, email, event, result, status, durationMs, warning, upstreamCode, upstreamStatus }) {
   const timestamp = time.toISOString();
+  const upstream = [upstreamCode, upstreamStatus != null && `HTTP ${upstreamStatus}`].filter(Boolean).join(' ');
   const details = [
     status != null && `HTTP ${status}`,
+    upstream && `Upstream ${upstream}`,
     durationMs != null && `${durationMs} ms`,
     warningLabels[warning],
   ].filter(Boolean).join(' · ');
   const outcome = resultLabels[result] ?? `${result[0].toUpperCase()}${result.slice(1).replaceAll('_', ' ')}`;
   return `<tr>
-    <td><time datetime="${timestamp}">${timestamp.slice(11, 19)}<small>${timestamp.slice(0, 10)}</small></time></td>
+    <td><time datetime="${timestamp}" data-local-time="activity">${timestamp.slice(11, 19)} UTC<small>${timestamp.slice(0, 10)}</small></time></td>
     <td class="activity-user">${escapeHtml(email ?? '—')}<small>${escapeHtml(eventLabels[event] ?? 'Relay event')}</small></td>
     <td><span${result === 'ok' ? '' : ' class="error"'}>${escapeHtml(outcome)}</span>${details ? `<small>${escapeHtml(details)}</small>` : ''}</td>
   </tr>`;
@@ -433,7 +467,7 @@ async function renderLogs(res, csrf, store, log) {
     return;
   }
   const activity = entries.length ? `<table class="activity" aria-labelledby="activity-title">
-    <thead><tr><th scope="col">Time (UTC)</th><th scope="col">User / event</th><th scope="col">Result</th></tr></thead>
+    <thead><tr><th scope="col">Time</th><th scope="col">User / event</th><th scope="col">Result</th></tr></thead>
     <tbody>${entries.map(activityRow).join('')}</tbody>
   </table>` : '<p class="empty">No recent activity.</p>';
   const totals = entries.reduce((total, entry) => ({
@@ -471,7 +505,7 @@ function attachmentRow({ id, email, attachmentId, size, expiresAt, maxExpiresAt,
     ? ` · ${hostNumber.format(size / 1_000)} kB` : ` · ${hostNumber.format(size / 1_000_000)} MB`;
   return `<li>
     <div><strong>${escapeHtml(email ?? '—')}</strong><small>Attachment ${escapeHtml(attachmentId)}${sizeText}</small></div>
-    <div>${active ? timeLeft(expiry, now) : 'Unavailable'}<small>Expires <time datetime="${expiry.toISOString()}">${attachmentTime.format(expiry)}</time></small>${active && !canExtend ? '<small>180-day limit reached</small>' : ''}</div>
+    <div>${active ? timeLeft(expiry, now) : 'Unavailable'}<small>Expires <time datetime="${expiry.toISOString()}" data-local-time="expiry">${attachmentTime.format(expiry)}</time></small>${active && !canExtend ? '<small>180-day limit reached</small>' : ''}</div>
     <form class="attachment-actions" action="${escapeHtml(pagePath)}" method="post" aria-label="Manage attachment ${escapeHtml(attachmentId)} for ${escapeHtml(email ?? 'this user')}">
       ${csrf}<input type="hidden" name="attachmentLinkId" value="${escapeHtml(id)}">
       <button type="submit" name="action" value="extend-attachment"${canExtend ? '' : ' disabled'}>Extend 90 days</button>
@@ -522,6 +556,7 @@ function render(res, csrf, content, { status = 200, close, logs = false, attachm
     </nav>
     ${content}
   </main>
+  <script>${localTimesScript}</script>
 </body>
 </html>`;
   res.writeHead(status, {

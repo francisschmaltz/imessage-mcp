@@ -59,7 +59,7 @@ const macToolReasons = {
   backend_mcp_ambiguous_contact: "The Mac MCP tool could not match the contact to a single person.",
   backend_mcp_privacy_restricted: "The requested operation exceeds the Mac MCP server’s configured privacy setting.",
   backend_mcp_database_unavailable: "The Mac MCP tool could not access its Messages database.",
-  backend_mcp_database_changed: "The Mac Messages database changed while the MCP tool was reading it. Retry the request.",
+  backend_mcp_database_changed: "The Mac Messages database changed during the check. If this repeats after Messages finishes syncing, restart the MCP service on the Mac.",
   backend_mcp_unsupported_schema: "The Mac MCP tool encountered an unsupported Messages database schema.",
   backend_mcp_decode_failed: "The Mac MCP tool could not decode the requested archive data.",
   backend_mcp_index_too_large: "The Mac MCP tool could not build its search index within the configured memory limit.",
@@ -106,6 +106,17 @@ export function backendDiagnostic(code, upstreamStatus) {
   if (!reason) return undefined;
   const validStatus = Number.isInteger(upstreamStatus) && upstreamStatus >= 100 && upstreamStatus <= 599;
   return { code, reason, ...(validStatus ? { upstreamStatus } : {}) };
+}
+
+export function isBackendErrorCode(code) {
+  return (typeof code === "string" && code.startsWith("backend_") && problemReasons.has(code)) ||
+    attachmentErrors.has(code) || code === "transcription_failed" ||
+    ["attachment_too_large", "attachment_range_unsatisfiable", "attachment_response_invalid"].includes(code);
+}
+
+export function backendToolProblem(reason) {
+  const code = typeof reason === "string" && reason.length <= 32 ? `backend_mcp_${reason.toLowerCase()}` : undefined;
+  return Object.hasOwn(macToolReasons, code) ? code : undefined;
 }
 
 export function backendConnectionProblem(error) {
@@ -155,8 +166,7 @@ function mcpProblem(body) {
     if (reply.error) return "backend_mcp_protocol_error";
     if (reply.result?.isError !== true) continue;
     const reason = reply.result.structuredContent?.error?.reason;
-    const code = typeof reason === "string" && reason.length <= 32 ? `backend_mcp_${reason.toLowerCase()}` : undefined;
-    return Object.hasOwn(macToolReasons, code) ? code : "backend_mcp_tool_error";
+    return backendToolProblem(reason) ?? "backend_mcp_tool_error";
   }
   return undefined;
 }
@@ -381,9 +391,9 @@ function fetchAttachment(backend, path, selection, signal, warn, range) {
 }
 
 async function sendTranscript(res, backend, attachmentId, config, signal, warn, diagnose) {
-  const fail = code => {
+  const fail = (code, upstreamStatus) => {
     const [status, reason] = transcriptionErrors.get(code);
-    diagnose({ code, reason });
+    diagnose({ code, reason, ...(upstreamStatus !== undefined ? { upstreamStatus } : {}) });
     return errorResponse(res, status, code);
   };
   if (!config) return fail("transcription_disabled");
@@ -411,8 +421,8 @@ async function sendTranscript(res, backend, attachmentId, config, signal, warn, 
         (audio.headers["content-encoding"] ?? "identity").toLowerCase() !== "identity") {
       return fail("transcription_unsupported");
     }
-    const text = await requestTranscription(config, audio, mime, length, signal);
-    if (!text) return fail("transcription_failed");
+    const { text, upstreamStatus } = await requestTranscription(config, audio, mime, length, signal);
+    if (!text) return fail("transcription_failed", upstreamStatus);
     const body = JSON.stringify({ text });
     res.writeHead(200, {
       "cache-control": "private, no-store",

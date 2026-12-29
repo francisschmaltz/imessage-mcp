@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { once } from "node:events";
 import { createServer } from "node:http";
 import { test } from "node:test";
-import { probeHostStatus, sanitizeHostStatus } from "../src/host-status.js";
+import { probeHostStatus, sanitizeHostError, sanitizeHostStatus } from "../src/host-status.js";
 
 const TOKEN = "synthetic-status-backend-token-12345";
 
@@ -41,6 +41,25 @@ test("probes host status using the Mac's privacy setting and keeps only diagnost
       res.end(JSON.stringify({ ...reply, result: {
         isError: true, structuredContent: { error: { reason: "DATABASE_UNAVAILABLE", message: TOKEN } },
       } }));
+    } else if (requests.length === 4) {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ ...reply, result: {
+        isError: true, structuredContent: { error: { reason: "DATABASE_CHANGED", message: TOKEN } },
+      } }));
+    } else if (requests.length === 5) {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({
+        jsonrpc: "2.0", id: 1,
+        error: { code: -32603, message: TOKEN, data: { diagnostic: "synthetic details", authorization: TOKEN } },
+      }));
+    } else if (requests.length === 6) {
+      res.writeHead(503, { "content-type": "application/problem+json" });
+      res.end(JSON.stringify({ title: "Synthetic outage", status: 503, detail: `Echo of ${TOKEN}` }));
+    } else if (requests.length === 7) {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ jsonrpc: "2.0", id: 1, result: {
+        isError: true, content: [{ type: "text", text: "Synthetic tool failure" }],
+      } }));
     } else {
       res.writeHead(200, { "content-type": "text/html" }).end(TOKEN);
     }
@@ -61,11 +80,28 @@ test("probes host status using the Mac's privacy setting and keeps only diagnost
   });
   assert.deepEqual(await probeHostStatus(backend, options), {
     state: "error", problem: "DATABASE_UNAVAILABLE", httpStatus: 200,
+    error: { reason: "DATABASE_UNAVAILABLE", message: "[redacted]" },
+  });
+  assert.deepEqual(await probeHostStatus(backend, options), {
+    state: "error", problem: "backend_mcp_database_changed", httpStatus: 200,
+    error: { reason: "DATABASE_CHANGED", message: "[redacted]" },
+  });
+  assert.deepEqual(await probeHostStatus(backend, options), {
+    state: "error", problem: "backend_mcp_protocol_error", rpcCode: -32603, httpStatus: 200,
+    error: { code: -32603, message: "[redacted]", data: { diagnostic: "synthetic details", authorization: "[redacted]" } },
+  });
+  assert.deepEqual(await probeHostStatus(backend, options), {
+    state: "error", problem: "backend_http_error", httpStatus: 503,
+    error: { title: "Synthetic outage", status: 503, detail: "Echo of [redacted]" },
+  });
+  assert.deepEqual(await probeHostStatus(backend, options), {
+    state: "error", problem: "backend_status_rejected", httpStatus: 200,
+    error: [{ type: "text", text: "Synthetic tool failure" }],
   });
   assert.deepEqual(await probeHostStatus(backend, options), {
     state: "error", problem: "backend_response_content_type", httpStatus: 200,
   });
-  assert.deepEqual(warnings, ["backend_http", "backend_http", "backend_http", "backend_http"]);
+  assert.deepEqual(warnings, Array(8).fill("backend_http"));
   assert.equal(requests[0].headers.authorization, `Bearer ${TOKEN}`);
   assert.equal(requests[0].headers["mcp-protocol-version"], "2025-06-18");
   assert.equal(requests[0].method, "POST");
@@ -74,6 +110,21 @@ test("probes host status using the Mac's privacy setting and keeps only diagnost
     jsonrpc: "2.0", id: 1, method: "tools/call",
     params: { name: "server_status", arguments: {} },
   });
+});
+
+test("bounds diagnostic JSON and masks a token echoed in an error key or header", () => {
+  assert.equal(sanitizeHostError({ message: "x".repeat(16 * 1024) }, TOKEN), undefined);
+  assert.deepEqual(sanitizeHostError({
+    [TOKEN]: true,
+    nested: { "Proxy-Authorization": "another credential", requestHeaders: { value: 1 }, diagnostic: "preserved" },
+  }, TOKEN), {
+    "[redacted]": true,
+    nested: { "Proxy-Authorization": "[redacted]", requestHeaders: "[redacted]", diagnostic: "preserved" },
+  });
+  const escapedToken = TOKEN + '\\"escaped';
+  assert.deepEqual(sanitizeHostError({
+    [`key:${escapedToken}`]: `Bearer ${escapedToken}`,
+  }, escapedToken), { "key:[redacted]": "Bearer [redacted]" });
 });
 
 test("preserves available diagnostics and omits malformed or absent fields", () => {
@@ -86,4 +137,7 @@ test("preserves available diagnostics and omits malformed or absent fields", () 
   assert.deepEqual(sanitizeHostStatus({
     state: "unreachable", problem: "backend_dns_not_found", httpStatus: TOKEN, token: TOKEN,
   }), { state: "unreachable", problem: "backend_dns_not_found" });
+  assert.deepEqual(sanitizeHostStatus({ state: "error", problem: "backend_mcp_protocol_error", rpcCode: TOKEN }), {
+    state: "error", problem: "backend_mcp_protocol_error",
+  });
 });

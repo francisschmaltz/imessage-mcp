@@ -31,6 +31,7 @@ test("bounds shared recent activity and keeps only allowlisted metadata", databa
   logger.log({
     event: "mcp_request", result: "upstream_timeout", status: 504, durationMs: 95_000,
     warning: "backend_http", email: EMAIL, accountId: "example-id", token: BACKEND_TOKEN, body: "synthetic message",
+    code: "backend_response_timeout", upstreamStatus: 200, reason: "synthetic diagnostic detail",
     messagesReturned: 100, imagesReturned: 100,
   });
   await logger.drain();
@@ -43,6 +44,7 @@ test("bounds shared recent activity and keeps only allowlisted metadata", databa
   assert.deepEqual({ ...activity[0], time: undefined }, {
     time: undefined, event: "mcp_request", result: "upstream_timeout", status: 504,
     durationMs: 95_000, warning: "backend_http", email: null, messagesReturned: null, imagesReturned: null,
+    upstreamCode: "backend_response_timeout", upstreamStatus: 200,
   });
   assert.ok(activity.slice(1).every(row => row.result === "ok" && row.messagesReturned === 2));
   assert.equal(output.length, ACTIVITY_LIMIT + 2);
@@ -54,7 +56,11 @@ test("attributes activity to a known account and preserves older rows without on
   const initialPool = newPool();
   const initial = await openStore(initialPool, key);
   await initial.appendActivity({ time: new Date(0), event: "mcp_request", result: "unauthorized" });
-  await initialPool.query("ALTER TABLE relay_activity DROP COLUMN account_id, DROP COLUMN account_activity_id");
+  await initialPool.query(`
+    ALTER TABLE relay_activity
+    DROP COLUMN account_id, DROP COLUMN account_activity_id,
+    DROP COLUMN upstream_code, DROP COLUMN upstream_status, DROP COLUMN upstream_activity_id
+  `);
 
   const store = await openStore(newPool(), key);
   t.after(() => Promise.all([initial.close(), store.close()]));
@@ -71,9 +77,10 @@ test("attributes activity to a known account and preserves older rows without on
     ["mcp_request", null],
   ]);
   assert.ok(rows.every(row => !("accountId" in row)));
+  assert.ok(rows.every(row => row.upstreamCode === null && row.upstreamStatus === null));
 });
 
-test("ignores attribution and usage from a slot that an older writer reused", databaseTest, async (t) => {
+test("ignores attribution, usage, and upstream errors from slots that an older writer reused", databaseTest, async (t) => {
   const { newPool } = await testDatabase(t);
   const pool = newPool();
   const store = await openStore(pool, randomBytes(32));
@@ -85,15 +92,22 @@ test("ignores attribution and usage from a slot that an older writer reused", da
   const [original] = await store.listActivity();
   assert.equal(original.email, EMAIL);
   assert.equal(original.imagesReturned, 1);
+  await store.appendActivity({
+    time: new Date(), event: "mcp_request", result: "upstream_error", upstreamCode: "backend_http_error", upstreamStatus: 500,
+  });
+  assert.ok((await store.listActivity()).some(row => row.upstreamCode === "backend_http_error" && row.upstreamStatus === 500));
 
   await pool.query(`
     UPDATE relay_activity SET
       id = id + $1::bigint, occurred_at = clock_timestamp(), event = 'mcp_request', result = 'unauthorized'
   `, [ACTIVITY_LIMIT]);
-  const [activity] = await store.listActivity();
-  assert.equal(activity.result, "unauthorized");
-  assert.equal(activity.email, null);
-  assert.equal(activity.imagesReturned, null);
+  for (const activity of await store.listActivity()) {
+    assert.equal(activity.result, "unauthorized");
+    assert.equal(activity.email, null);
+    assert.equal(activity.imagesReturned, null);
+    assert.equal(activity.upstreamCode, null);
+    assert.equal(activity.upstreamStatus, null);
+  }
 });
 
 async function storeFor(t) {
@@ -110,7 +124,8 @@ function linkUser(store, user = {}) {
 test("shares host status across stores and discards stale checks", databaseTest, async (t) => {
   const { newPool } = await testDatabase(t);
   const key = randomBytes(32);
-  const first = await openStore(newPool(), key);
+  const firstPool = newPool();
+  const first = await openStore(firstPool, key);
   const replacement = await openStore(newPool(), key);
   t.after(() => Promise.all([first.close(), replacement.close()]));
   await linkUser(first, { enabled: false });
@@ -138,11 +153,18 @@ test("shares host status across stores and discards stale checks", databaseTest,
   assert.deepEqual(details, status);
 
   const failureCheck = await first.getHostCheck(EMAIL);
+  const error = { reason: "DATABASE_UNAVAILABLE", message: "Synthetic Mac error", nested: [1] };
   assert.equal(await first.recordHostStatus(failureCheck, {
-    ...status, state: "error", problem: "DATABASE_UNAVAILABLE", reason: "synthetic error detail",
+    ...status, state: "error", problem: "DATABASE_UNAVAILABLE", error: { ...error, token: BACKEND_TOKEN },
   }), true);
   const failure = (await replacement.listUsers())[0].hostStatus;
-  assert.deepEqual(failure, { checkedAt: failure.checkedAt, problem: "DATABASE_UNAVAILABLE", state: "error" });
+  assert.deepEqual(failure, {
+    checkedAt: failure.checkedAt, problem: "DATABASE_UNAVAILABLE", state: "error", error: { ...error, token: "[redacted]" },
+  });
+  const { rows: [{ host_status }] } = await firstPool.query("SELECT host_status FROM relay_users WHERE email = $1", [EMAIL]);
+  assert.equal(typeof host_status.sealedError, "string");
+  assert.equal(host_status.error, undefined);
+  assert.doesNotMatch(JSON.stringify(host_status), /Synthetic Mac error|synthetic-mac-token/);
 
   const beforeRotate = await replacement.getHostCheck(EMAIL);
   await linkUser(first, { backendToken: "synthetic-rotated-host-status-token" });

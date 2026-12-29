@@ -21,6 +21,7 @@ The privacy mode you choose (`full`, `redacted`, or `aggregate`) limits what a r
 - **Search index.** Built from your messages and cached, encrypted, in `~/Library/Caches/imessage-mcp` so the next start is fast. The key comes from your Messages database itself, so only an app that can already read your messages can open it.
 - **Semantic index.** The full-privacy server stores vectors and source references in a separate encrypted checkpoint in the same cache directory. The downloaded public model files are cached separately from the vectors. The model runs locally.
 - **Diagnostics.** Logs contain tool names, durations, and error codes. Queries, names, handles, paths, and message text are excluded.
+- **Relay status checks.** The relay stores the latest failed status check's JSON encrypted for relay admins, after masking credentials. Relay activity logs record upstream error codes and HTTP statuses.
 
 ## Who it is shared with
 

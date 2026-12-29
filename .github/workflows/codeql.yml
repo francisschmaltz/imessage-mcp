@@ -1,9 +1,6 @@
 name: codeql
 
-# Advanced setup rather than GitHub's default setup: default setup never
-# analyzes commits pushed by Dependabot, so its pull requests could not collect
-# the two required Analyze checks and auto-merge stalled. These job names are
-# the ones the branch ruleset requires, so keep them exactly as they are.
+# The branch ruleset requires these Analyze job names.
 
 on:
   pull_request:
